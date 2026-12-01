@@ -505,6 +505,31 @@ class ProjectRuntimeTests(unittest.TestCase):
                     "https://files.pythonhosted.org/packages/other/test.whl",
                 )
 
+    def test_official_repository_rename_preserves_exact_release_wheel(self) -> None:
+        legacy = ("https://github.com/mow-coding/zettel-kasten/releases/download/"
+                  "v0.4.69b60/wom_kit-0.4.69b60-py3-none-any.whl")
+        current = legacy.replace("/mow-coding/", "/MOW-Basoon/")
+        approved = project_runtime._RuntimeArtifactRedirectHandler(
+            source_kind="github_release", callback=None, stage="repository_rename")
+        request = project_runtime.urllib.request.Request(legacy)
+        hop = approved.redirect_request(request, None, 301, "Moved Permanently", {}, current)
+        self.assertEqual(hop.full_url, current)
+        for changed in (current.replace("/MOW-Basoon/", "/other/"),
+                        current.replace("b60", "b61"), current + "?download=1"):
+            with self.subTest(changed=changed), self.assertRaisesRegex(
+                project_runtime.ProjectRuntimeError, "project_runtime_artifact_redirect_unsafe"
+            ):
+                approved.redirect_request(request, None, 301, "Moved Permanently", {}, changed)
+        for url in (legacy, current):
+            with self.subTest(url=url):
+                direct = {"url": url, "archive_info": {"hashes": {"sha256": "a" * 64}}}
+                with patch.object(project_runtime.importlib.metadata, "distribution") as distribution:
+                    distribution.return_value.version = "0.4.69b60"
+                    distribution.return_value.read_text.return_value = json.dumps(direct)
+                    wheel, decision = project_runtime.bootstrap_wheel_for_target("v0.4.69b60")
+                self.assertTrue(decision["available"])
+                self.assertEqual(wheel.url, url)
+
     def test_runtime_mutation_snapshot_detects_and_then_confirms_orphan_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "project"

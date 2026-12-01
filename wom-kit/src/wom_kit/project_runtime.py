@@ -113,7 +113,7 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40,64}$")
 WHEEL_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}\.whl$")
 DIST_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9])?$")
 PUBLIC_WHEEL_PATH_RE = re.compile(
-    r"^/mow-coding/zettel-kasten/releases/download/"
+    r"^/(?:mow-coding|MOW-Basoon)/zettel-kasten/releases/download/"
     r"v(?P<version>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:b[1-9][0-9]*)?)/"
     r"wom_kit-(?P=version)-py3-none-any\.whl$"
 )
@@ -3105,6 +3105,18 @@ def _release_asset_redirect_url_valid(url: str) -> bool:
     )
 
 
+def _release_repository_redirect_valid(source_url: str, target_url: str) -> bool:
+    # GitHub redirects the historical install link to the renamed repository
+    # before issuing the signed CDN URL. Only the owner component may change.
+    legacy = "https://github.com/mow-coding/"
+    current = "https://github.com/MOW-Basoon/"
+    return (
+        source_url.startswith(legacy)
+        and PUBLIC_WHEEL_PATH_RE.fullmatch(source_url.removeprefix("https://github.com")) is not None
+        and target_url == current + source_url.removeprefix(legacy)
+    )
+
+
 class _RuntimeArtifactRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(
         self,
@@ -3127,8 +3139,9 @@ class _RuntimeArtifactRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        if self.source_kind != "github_release" or not _release_asset_redirect_url_valid(
-            newurl
+        if self.source_kind != "github_release" or not (
+            _release_asset_redirect_url_valid(newurl)
+            or _release_repository_redirect_valid(req.full_url, newurl)
         ):
             raise ProjectRuntimeError("project_runtime_artifact_redirect_unsafe")
         _emit(self.callback, self.stage, "heartbeat")
@@ -3231,6 +3244,7 @@ def _download_exact_artifact(
                     and final_url.path == initial_url.path
                     and not final_url.query
                 )
+                or _release_repository_redirect_valid(url, response.geturl())
                 or _release_asset_redirect_url_valid(response.geturl())
             )
         )
