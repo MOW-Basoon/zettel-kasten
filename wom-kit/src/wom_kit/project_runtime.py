@@ -33,6 +33,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from .schema_validator import validate_schema
 from .version_policy import release_version_value
+from . import release_origin
 from .process_launch import noninteractive_creationflags
 
 
@@ -112,11 +113,6 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40,64}$")
 WHEEL_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}\.whl$")
 DIST_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9])?$")
-PUBLIC_WHEEL_PATH_RE = re.compile(
-    r"^/(?:mow-coding|MOW-Basoon)/zettel-kasten/releases/download/"
-    r"v(?P<version>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:b[1-9][0-9]*)?)/"
-    r"wom_kit-(?P=version)-py3-none-any\.whl$"
-)
 PROJECT_RUNTIME_TRANSIENT_UNLINK_ATTEMPTS = 8
 PROJECT_RUNTIME_TRANSIENT_UNLINK_BACKOFF_SECONDS = 0.025
 PROJECT_RUNTIME_TRANSIENT_TREE_SCAN_ATTEMPTS = 3
@@ -1089,7 +1085,7 @@ def bootstrap_wheel_for_target(target: str) -> tuple[BootstrapWheel | None, dict
     if not isinstance(url, str) or not isinstance(archive_info, dict):
         return None, unavailable
     parsed = urllib.parse.urlparse(url)
-    path_match = PUBLIC_WHEEL_PATH_RE.fullmatch(parsed.path)
+    path_match = release_origin.official_wheel_match(url)
     if (
         parsed.scheme != "https"
         or (parsed.hostname or "").casefold() != "github.com"
@@ -3105,18 +3101,6 @@ def _release_asset_redirect_url_valid(url: str) -> bool:
     )
 
 
-def _release_repository_redirect_valid(source_url: str, target_url: str) -> bool:
-    # GitHub redirects the historical install link to the renamed repository
-    # before issuing the signed CDN URL. Only the owner component may change.
-    legacy = "https://github.com/mow-coding/"
-    current = "https://github.com/MOW-Basoon/"
-    return (
-        source_url.startswith(legacy)
-        and PUBLIC_WHEEL_PATH_RE.fullmatch(source_url.removeprefix("https://github.com")) is not None
-        and target_url == current + source_url.removeprefix(legacy)
-    )
-
-
 class _RuntimeArtifactRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(
         self,
@@ -3141,7 +3125,7 @@ class _RuntimeArtifactRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         if self.source_kind != "github_release" or not (
             _release_asset_redirect_url_valid(newurl)
-            or _release_repository_redirect_valid(req.full_url, newurl)
+            or (code in {301, 308} and release_origin.repository_move(req.full_url, newurl))
         ):
             raise ProjectRuntimeError("project_runtime_artifact_redirect_unsafe")
         _emit(self.callback, self.stage, "heartbeat")
@@ -3198,7 +3182,7 @@ def _download_exact_artifact(
             and not initial_url.params
             and not initial_url.query
             and not initial_url.fragment
-            and PUBLIC_WHEEL_PATH_RE.fullmatch(initial_url.path) is not None
+            and release_origin.official_wheel_match(url) is not None
         )
     else:
         initial_valid = False
@@ -3244,7 +3228,7 @@ def _download_exact_artifact(
                     and final_url.path == initial_url.path
                     and not final_url.query
                 )
-                or _release_repository_redirect_valid(url, response.geturl())
+                or release_origin.repository_move(url, response.geturl())
                 or _release_asset_redirect_url_valid(response.geturl())
             )
         )

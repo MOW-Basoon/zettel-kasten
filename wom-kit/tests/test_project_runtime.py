@@ -508,13 +508,17 @@ class ProjectRuntimeTests(unittest.TestCase):
     def test_official_repository_rename_preserves_exact_release_wheel(self) -> None:
         legacy = ("https://github.com/mow-coding/zettel-kasten/releases/download/"
                   "v0.4.69b60/wom_kit-0.4.69b60-py3-none-any.whl")
-        current = legacy.replace("/mow-coding/", "/MOW-Basoon/")
+        current = legacy.replace("/mow-coding/", "/example-owner/")
+        registry = patch.object(project_runtime.release_origin, "_current_repository",
+                                return_value="example-owner/zettel-kasten")
+        registry.start()
+        self.addCleanup(registry.stop)
         approved = project_runtime._RuntimeArtifactRedirectHandler(
             source_kind="github_release", callback=None, stage="repository_rename")
         request = project_runtime.urllib.request.Request(legacy)
         hop = approved.redirect_request(request, None, 301, "Moved Permanently", {}, current)
         self.assertEqual(hop.full_url, current)
-        for changed in (current.replace("/MOW-Basoon/", "/other/"),
+        for changed in (current.replace("/example-owner/", "/other/"),
                         current.replace("b60", "b61"), current + "?download=1"):
             with self.subTest(changed=changed), self.assertRaisesRegex(
                 project_runtime.ProjectRuntimeError, "project_runtime_artifact_redirect_unsafe"
@@ -529,6 +533,27 @@ class ProjectRuntimeTests(unittest.TestCase):
                     wheel, decision = project_runtime.bootstrap_wheel_for_target("v0.4.69b60")
                 self.assertTrue(decision["available"])
                 self.assertEqual(wheel.url, url)
+
+    def test_release_repository_lookup_checks_identity_and_fails_closed(self) -> None:
+        origin = project_runtime.release_origin
+        url = ("https://github.com/example-owner/zettel-kasten/releases/download/"
+               "v0.4.3/wom_kit-0.4.3-py3-none-any.whl")
+        origin._current_repository.cache_clear()
+        self.addCleanup(origin._current_repository.cache_clear)
+        with patch.object(origin.urllib.request, "urlopen") as open_url:
+            response = open_url.return_value.__enter__.return_value
+            response.geturl.return_value = f"https://api.github.com/repositories/{origin.REPOSITORY_ID}"
+            for identity, expected in ((0, False), (origin.REPOSITORY_ID, True)):
+                response.read.return_value = json.dumps(
+                    {"id": identity, "full_name": "example-owner/zettel-kasten"}).encode()
+                self.assertEqual(origin.official_wheel_match(url) is not None, expected)
+            self.assertEqual(open_url.call_count, 2)
+            self.assertIsNotNone(origin.official_wheel_match(url))
+            self.assertEqual(open_url.call_count, 2)
+        origin._current_repository.cache_clear()
+        with patch.object(origin.urllib.request, "urlopen", side_effect=OSError):
+            self.assertIsNone(origin.official_wheel_match(url))
+            self.assertIsNotNone(origin.official_wheel_match(url.replace("example-owner", "mow-coding")))
 
     def test_runtime_mutation_snapshot_detects_and_then_confirms_orphan_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
