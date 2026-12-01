@@ -318,6 +318,13 @@ class CleanupOpenTests(unittest.TestCase):
         url = opening.presign_get(self.transport, key=KEY, ttl_seconds=60, now=datetime(2026, 9, 28, tzinfo=timezone.utc))
         self.assertIn("%252F", url)
         self.assertEqual(unquote(urlsplit(url).path), "/synthetic-bucket/" + KEY)
+        image_url = opening.presign_get(self.transport, key=KEY, ttl_seconds=60,
+                                        now=datetime(2026, 9, 28, tzinfo=timezone.utc), inline_media_type="image/png")
+        self.assertIn("response-content-type=image%2Fpng", image_url)
+        self.assertIn("response-content-disposition=inline", image_url)
+        unknown = opening.presign_get(self.transport, key=KEY, ttl_seconds=60,
+                                      now=datetime(2026, 9, 28, tzinfo=timezone.utc), inline_media_type="text/html")
+        self.assertEqual(unknown, url)
         for invalid in (0, 59, 86401, True, "900"):
             with self.assertRaises(opening.ObjectStorageOpenError):
                 opening.presign_get(self.transport, key=KEY, ttl_seconds=invalid)

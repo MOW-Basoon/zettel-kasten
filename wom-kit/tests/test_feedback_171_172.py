@@ -134,6 +134,22 @@ class RemotePreservationTests(unittest.TestCase):
         result = verifier.verify(key="synthetic-object", object_id=oid, size=len(b"synthetic object"))
         self.assertEqual(result["state"], "checksum_mismatch")
 
+    def test_repeated_plan_digest_with_no_conditional_head_rechecks_persisted_proof(self):
+        from wom_kit import remote_preservation_proof as proofs
+        with tempfile.TemporaryDirectory() as tmp:
+            root = rs._build_root(Path(tmp))
+            (root / ".gitignore").write_text("profiles/local/\n", encoding="utf-8")
+            store = proofs.ProofStore(root, rs._KeyProvider())
+            transport, state, calls, oid = self._transport()
+            for expected in ("verified_match", "checksum_mismatch"):
+                verifier = proofs.PreservationVerifier(transport, store_ref="synthetic", execution_sha256="same-plan",
+                                                       proof_store=store)
+                observed = verifier.verify(key="synthetic-object", object_id=oid, size=len(state["data"]))
+                self.assertEqual(observed["state"], expected)
+                transport.head_object_if_match = None
+                state["data"] = bytes(len(state["data"]))
+            self.assertEqual(sum(call["method"] == "GET" for call in calls), 2)
+
     def test_signed_proof_survives_execution_without_a_second_download(self):
         from wom_kit import remote_preservation_proof as proofs
         with tempfile.TemporaryDirectory() as tmp:

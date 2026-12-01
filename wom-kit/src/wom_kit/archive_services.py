@@ -148930,7 +148930,7 @@ def object_storage_map_key_binds_digest_segment(remote_key: Any, digest: Any) ->
     return stem == clean
 
 
-def read_object_storage_key_map(map_path: Path, *, max_entries: int) -> dict[str, Any]:
+def read_object_storage_key_map(map_path: Path, *, max_entries: int, hold_conflicts: bool = False) -> dict[str, Any]:
     """Load an operator --key-map: JSONL, UTF-8, one object per line (§2/§5).
 
     Each line is exactly {"sha256":"<64hex>","remote_key":"<exact key>"}. Mirrors
@@ -148956,6 +148956,7 @@ def read_object_storage_key_map(map_path: Path, *, max_entries: int) -> dict[str
     blockers: list[str] = []
     warnings: list[str] = []
     key_map: dict[str, str] = {}
+    conflicting_keys: dict[str, set[str]] = {}
     entry_count = 0
     duplicate_deduped = 0
     if not isinstance(map_path, Path) or not map_path.is_file():
@@ -149011,6 +149012,9 @@ def read_object_storage_key_map(map_path: Path, *, max_entries: int) -> dict[str
                     if key_map[row_sha] == raw_key:
                         duplicate_deduped += 1
                         continue
+                    if hold_conflicts:
+                        conflicting_keys.setdefault(row_sha, {key_map[row_sha]}).add(raw_key)
+                        continue
                     blockers.append(
                         "key-map has a duplicate sha256 with conflicting remote_keys; refusing to adopt."
                     )
@@ -149019,7 +149023,8 @@ def read_object_storage_key_map(map_path: Path, *, max_entries: int) -> dict[str
     except (OSError, UnicodeError):
         blockers.append("key-map could not be read safely as UTF-8 JSONL.")
     return {
-        "map": key_map,
+        "map": {digest: key for digest, key in key_map.items() if digest not in conflicting_keys},
+        **({"conflicting_keys": conflicting_keys} if hold_conflicts else {}),
         "entry_count": entry_count,
         "duplicate_deduped": duplicate_deduped,
         "blockers": unique_preserve_order(blockers),
