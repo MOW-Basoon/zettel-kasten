@@ -239,6 +239,8 @@ class ExactHumanApprovalOperation(Enum):
     draft_disposition = "draft_disposition"
     object_storage_remote_cleanup = "object_storage_remote_cleanup"
     object_storage_open = "object_storage_open"
+    migration_remote_verification = "migration_remote_verification"
+    migration_local_offload = "migration_local_offload"
     operation_control_cancel = "operation_control_cancel"
     activity_cleanup = "activity_cleanup"
     zet_revision_write = "zet_revision_write"
@@ -622,6 +624,8 @@ _OPERATION_LABELS = {
     ExactHumanApprovalOperation.draft_disposition: "초안 보류 상태 기록",
     ExactHumanApprovalOperation.object_storage_remote_cleanup: "확정된 원격 임시물 정리",
     ExactHumanApprovalOperation.object_storage_open: "원격 파일 열기",
+    ExactHumanApprovalOperation.migration_remote_verification: "이관 원본 대조",
+    ExactHumanApprovalOperation.migration_local_offload: "이관 폴더 사본 정리",
     ExactHumanApprovalOperation.operation_control_cancel: "진행 중인 작업 중단 요청",
     ExactHumanApprovalOperation.activity_cleanup: "활동 자료 정리",
     ExactHumanApprovalOperation.zet_revision_write: "정본 zet 의미 개정",
@@ -776,6 +780,8 @@ _OPERATION_QUESTIONS = {
     ExactHumanApprovalOperation.draft_disposition: "검토한 초안의 보류 이유와 조건을 기록할까요?",
     ExactHumanApprovalOperation.object_storage_remote_cleanup: "확정한 원격 임시물 정리 계획을 실행할까요?",
     ExactHumanApprovalOperation.object_storage_open: "이 원격 파일의 임시 읽기 링크를 발급할까요?",
+    ExactHumanApprovalOperation.migration_remote_verification: "이관 폴더의 사본과 R2 원본의 내용을 확인할까요?",
+    ExactHumanApprovalOperation.migration_local_offload: "선택한 이관 폴더에서 검증된 사본을 지울까요?",
     ExactHumanApprovalOperation.operation_control_cancel: "이 실행에 안전한 중단을 요청할까요?",
     ExactHumanApprovalOperation.activity_cleanup: "검토한 제안으로 이 활동 자료를 정리할까요?",
     ExactHumanApprovalOperation.zet_revision_write: "검토한 제안으로 이 정본 zet를 개정할까요?",
@@ -1085,6 +1091,12 @@ _OPERATION_SUMMARIES = {
     ExactHumanApprovalOperation.object_storage_open: (
         "선택한 파일만 읽는 한시적 링크를 발급합니다. 링크와 비밀값은 일반 로그나 zet 본문에 남기지 않습니다."
     ),
+    ExactHumanApprovalOperation.migration_remote_verification: (
+        "등록된 저장소에서 원본을 읽고 SHA-256과 크기를 대조합니다. 확인한 사본 목록을 이 PC의 비공개 프로필에 저장합니다."
+    ),
+    ExactHumanApprovalOperation.migration_local_offload: (
+        "승인 목록에 있는 파일의 위치와 내용, 원격 원본의 상태를 다시 확인합니다. 조건이 맞는 PC 사본만 삭제하고 파일별 결과를 기록합니다."
+    ),
     ExactHumanApprovalOperation.operation_control_cancel: (
         "현재 처리 중인 변경 결과를 기록한 뒤 다음 단계 전에 멈추도록 요청합니다. 요청 접수와 중단 완료를 구분하며 프로세스를 강제 종료하지 않습니다."
     ),
@@ -1284,6 +1296,8 @@ _OPERATION_APPROVE_BUTTONS = {
     ExactHumanApprovalOperation.draft_disposition: "상태 기록",
     ExactHumanApprovalOperation.object_storage_remote_cleanup: "확정 계획 실행",
     ExactHumanApprovalOperation.object_storage_open: "파일 열기",
+    ExactHumanApprovalOperation.migration_remote_verification: "원본 대조하기",
+    ExactHumanApprovalOperation.migration_local_offload: "검증된 사본 삭제",
     ExactHumanApprovalOperation.operation_control_cancel: "중단 요청",
     ExactHumanApprovalOperation.activity_cleanup: "정리 실행",
     ExactHumanApprovalOperation.zet_revision_write: "개정 실행",

@@ -19124,11 +19124,21 @@ def print_object_storage_restore_result(result: dict[str, Any], output_format: s
         print(f"Next: {action}")
 
 
-def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str) -> int:
+def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str, *, effects_state=None, cause=None) -> int:
     return _exact_human_approval_cli_error(
         args,
         lifecycle_action="object_storage_bytes_offload",
         reason_code=reason_code,
+        effects_state=effects_state,
+        cause=cause,
+        next_safe_actions=(
+            ["Check the enabled object-storage binding's auth.account_ref in provider-bindings.yml.",
+             "For migrated files, preview object-storage-offload with --migration-root, --migration-ledger, "
+             "--migration-key-map and --registered-store-ref. Keep --store-ref set to the historical upload label."]
+            if reason_code == "object_storage_offload_setup_evidence_missing" else
+            ["Repeat --verify-migration from the original folder and compare the new held counts before approving."]
+            if reason_code.startswith("migration_adoption_") else None
+        ),
     )
 
 
@@ -19150,6 +19160,57 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
 
     if bool(args.dry_run) == bool(args.approve):
         return _object_storage_offload_cli_error(args, "object_storage_offload_plan_invalid")
+    migration_inputs = [getattr(args, key, None) for key in
+                        ("migration_root", "migration_ledger", "migration_key_map", "registered_store_ref")]
+    verify_migration = bool(getattr(args, "verify_migration", False))
+    ledger_fields = [getattr(args, field, None) for field in ("migration_sha256_field", "migration_size_field")]
+    if any(field is not None for field in ledger_fields) and not all(migration_inputs):
+        return _object_storage_offload_cli_error(args, "migration_scope_invalid")
+    if getattr(args, "apply_migration", None):
+        from . import migration_offload
+        if (any(migration_inputs) or verify_migration or any(getattr(args, key, None) for key in
+                ("only", "all_sessions", "object_list", "captured_by_session", "this_session",
+                 "resume_execution_sha256", "resume_approval_id", "min_age_days", "min_size_bytes", "max_objects"))):
+            return _object_storage_offload_cli_error(args, "migration_scope_invalid")
+        try:
+            factory = _object_storage_live_transport_factory(args,
+                invalid=lambda: migration_offload.MigrationOffloadError("migration_connection_invalid"),
+                unavailable=lambda: migration_offload.MigrationOffloadError("migration_credentials_unavailable"))
+            return migration_offload.cleanup_selection(Path(args.archive_root), args, factory)
+        except (ValueError, OSError, archive_services.ArchiveServiceError, ExactHumanApprovalError,
+                ExactHumanApprovalWindowsError, ExactHumanApprovalWorkflowError, ExactOperationManifestError,
+                object_storage_offload.ObjectStorageOffloadError, object_storage_adoption.ObjectStorageAdoptionError,
+                object_storage_restore.ObjectStorageRestoreError, object_storage_preservation.ObjectStoragePreservationError) as error:
+            return _object_storage_offload_cli_error(args, getattr(error, "code", "migration_cleanup_failed"),
+                effects_state="unknown" if args.approve else "none",
+                cause={"cause_code": error.cause_code, "cause_stage": error.cause_stage}
+                if isinstance(error, ExactHumanApprovalWorkflowError) and error.cause_code else None)
+    if any(migration_inputs) or verify_migration:
+        from . import activity_cleanup, migration_offload
+        if (not all(migration_inputs) or (args.approve and not verify_migration) or bool(args.only) == bool(args.all_sessions)
+                or any(getattr(args, key, None) for key in ("object_list", "captured_by_session", "this_session",
+                       "resume_execution_sha256", "resume_approval_id", "min_age_days", "min_size_bytes", "max_objects"))):
+            return _object_storage_offload_cli_error(args, "migration_scope_invalid")
+        try:
+            progress, _ = _object_storage_restore_progress_hooks(args)
+            inventory = migration_offload.match_inventory(args.archive_root, folder=args.migration_root,
+                ledgers=args.migration_ledger, key_map=args.migration_key_map, old_ref=args.store_ref,
+                store_ref=args.registered_store_ref, provider=args.provider_kind, only=args.only,
+                sha256_field=ledger_fields[0] or "sha256", size_field=ledger_fields[1] or "bytes", progress=progress)
+            if verify_migration:
+                factory = _object_storage_live_transport_factory(args,
+                    invalid=lambda: migration_offload.MigrationOffloadError("migration_connection_invalid"),
+                    unavailable=lambda: migration_offload.MigrationOffloadError("migration_credentials_unavailable"))
+                return migration_offload.review_remote(Path(args.archive_root), args, inventory, factory, progress=progress)
+        except (activity_cleanup.ActivityCleanupError, migration_offload.MigrationOffloadError,
+                object_storage_restore.ObjectStorageRestoreError,
+                object_storage_preservation.ObjectStoragePreservationError) as error:
+            return _object_storage_offload_cli_error(args, error.code)
+        except (OSError, ValueError, archive_services.ArchiveServiceError):
+            return _object_storage_offload_cli_error(args, "migration_inventory_unavailable")
+        except (ExactHumanApprovalError, ExactHumanApprovalWindowsError, ExactHumanApprovalWorkflowError) as error:
+            return _object_storage_offload_cli_error(args, error.code)
+        return migration_offload.local_preview(inventory)
     reviewer = str(getattr(args, "reviewed_by", None) or "").strip()
     expected_manifest_sha256 = str(getattr(args, "expected_manifest_sha256", None) or "").strip().lower()
     resume_approval_id = str(getattr(args, "resume_approval_id", None) or "").strip()
@@ -19283,6 +19344,44 @@ def _print_storage_capacity_cost(result):
 def print_object_storage_offload_result(result: dict[str, Any], output_format: str) -> None:
     if output_format == "json":
         print_json(result)
+        return
+    if result.get("state") == "local_inventory_matched":
+        folder = result["migration_folder"]
+        managed = result["managed_folder"]
+        print(f"Migration folder awaiting remote verification: {folder['awaiting_remote_check_count']} files, "
+              f"{folder['awaiting_remote_check_bytes']} bytes.")
+        print(f"Held: {folder['held_count']} files, {folder['held_bytes']} bytes; "
+              f"ledger objects not located: {folder['missing_local_object_count']}.")
+        for reason, count in sorted(folder["held_reasons"].items()):
+            print(f"{reason}: {count}")
+        print(f"Separate managed copies: {managed['separate_copy_count']} files, "
+              f"{managed['separate_copy_bytes']} bytes. Selected from managed storage: 0.")
+        if result.get("plan_sha256"):
+            print(f"Verification plan SHA-256: {result['plan_sha256']}")
+        for action in result["next_safe_actions"]:
+            print(f"Next: {action}")
+        return
+    if result.get("state") == "remote_review_complete":
+        folder = result["migration_folder"]
+        print(f"Verified migration copies: {folder['verified_count']} files, {folder['verified_bytes']} bytes.")
+        print(f"Held: {folder['held_count']} files, {folder['held_bytes']} bytes.")
+        for reason, count in sorted(folder["held_reasons"].items()):
+            print(f"{reason}: {count}")
+        print(f"Verified selection SHA-256: {result['selection_sha256']}")
+        print(f"Separate managed copies: {result['managed_folder']['separate_copy_count']} files, "
+              f"{result['managed_folder']['separate_copy_bytes']} bytes. Selected from managed storage: 0.")
+        for action in result["next_safe_actions"]:
+            print(f"Next: {action}")
+        return
+    if result.get("schema") == "wom-kit/migration-offload-cleanup/v1":
+        print(f"Migration folder: {result.get('planned_object_count', result.get('deleted_count', 0))} copies, "
+              f"{result.get('planned_local_bytes_freed', result.get('local_bytes_freed', 0))} bytes "
+              + ("selected." if result.get("dry_run") else "removed."))
+        print("Selected from managed storage: 0 bytes.")
+        for reason, count in sorted(result.get("held_reasons", {}).items()):
+            print(f"{reason}: {count}")
+        for action in result.get("next_safe_actions", []):
+            print(f"Next: {action}")
         return
     print(f"Object-storage offload {result.get('state') or 'blocked'}.")
     _print_storage_capacity_cost(result)
@@ -42834,6 +42933,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     object_storage_offload_parser.add_argument("archive_root", help="Archive root to offload from.")
+    object_storage_offload_parser.add_argument("--migration-root", help="Selected original migration folder.")
+    object_storage_offload_parser.add_argument("--migration-ledger", action="append", help="Prehashed migration JSONL ledger (repeatable).")
+    object_storage_offload_parser.add_argument("--migration-sha256-field", help="SHA-256 field in the selected ledger (default: sha256).")
+    object_storage_offload_parser.add_argument("--migration-size-field", help="Byte length field in the selected ledger (default: bytes).")
+    object_storage_offload_parser.add_argument("--migration-key-map", help="Historical sha256-to-remote_key JSONL map.")
+    object_storage_offload_parser.add_argument("--registered-store-ref", help="Current registered account_ref paired with the historical --store-ref.")
+    object_storage_offload_parser.add_argument("--verify-migration", action="store_true",
+        help="Review full R2 bytes and save a private selection. Requires the current connection and credential references; never deletes.")
+    object_storage_offload_parser.add_argument("--apply-migration", metavar="SELECTION_SHA256",
+        help="Inspect or apply a signed, fully verified migration selection with the registered --store-ref. "
+             "Use --approve with the same --expected-manifest-sha256 and reviewer to remove only the selected copies.")
     object_storage_offload_parser.add_argument(
         "--provider-kind",
         choices=sorted(archive_services.OBJECT_STORAGE_ALLOWED_PROVIDERS),

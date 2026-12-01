@@ -20,6 +20,8 @@ from .operation_target_leases import TargetLeases
 PLAN_SCHEMA = "wom-kit/object-storage-open-plan/v1"
 RESULT_SCHEMA = "wom-kit/object-storage-open-result/v1"
 DEFAULT_TTL_SECONDS = 900
+INLINE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp",
+                                "application/pdf", "audio/mpeg", "audio/ogg", "video/mp4", "video/webm"})
 
 
 class ObjectStorageOpenError(services.ArchiveServiceError):
@@ -60,6 +62,9 @@ def _prepare(root, *, object_id, store_ref, ttl_seconds, provider_kind, remote_b
                 if type(size) is not int or size < 0:
                     raise ObjectStorageOpenError("object_storage_open_identity_missing")
                 candidate = {"remote_key": key, "object_id": object_id, "size": size}
+                mime = row.get("mime")
+                if isinstance(mime, str) and mime in INLINE_MEDIA_TYPES:
+                    candidate["inline_media_type"] = mime
                 if candidate not in candidates:
                     candidates.append(candidate)
     if len(candidates) != 1:
@@ -85,7 +90,7 @@ def plan_open(archive_root, *, object_id, store_ref, remote_binding, ttl_seconds
             "private_values_echoed": False, "signed_url_returned": False}
 
 
-def presign_get(transport, *, key, ttl_seconds, now=None):
+def presign_get(transport, *, key, ttl_seconds, now=None, inline_media_type=None):
     """SigV4 query authentication using the existing transport's signing helpers.
 
     Only this local adapter accesses signing material. It accepts the already
@@ -104,6 +109,9 @@ def presign_get(transport, *, key, ttl_seconds, now=None):
         scope = services._sigv4_scope(amz_date, remote["region"], remote["service"])
         query = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": transport._access_key_id + "/" + scope,
                  "X-Amz-Date": amz_date, "X-Amz-Expires": str(ttl_seconds), "X-Amz-SignedHeaders": "host"}
+        if inline_media_type in INLINE_MEDIA_TYPES:
+            query["response-content-type"] = inline_media_type
+            query["response-content-disposition"] = "inline"
         uri = services._sigv4_canonical_uri(remote["bucket"] + "/" + key)
         block, signed = services._sigv4_canonical_headers({"host": remote["endpoint_host"]})
         canonical = services._sigv4_canonical_request("GET", uri, services._sigv4_query_encode(query), block, signed, services.SIGV4_UNSIGNED_PAYLOAD)
@@ -144,7 +152,10 @@ def execute_open_approved(archive_root, *, object_id, store_ref, remote_binding,
         signing_time = now or datetime.now(timezone.utc)
         if signing_time.tzinfo is None:
             raise ObjectStorageOpenError("object_storage_open_time_invalid")
-        url = (signer or presign_get)(transport, key=target["remote_key"], ttl_seconds=ttl_seconds, now=signing_time)
+        options = {"key": target["remote_key"], "ttl_seconds": ttl_seconds, "now": signing_time}
+        if signer is None and "inline_media_type" in target:
+            options["inline_media_type"] = target["inline_media_type"]
+        url = (signer or presign_get)(transport, **options)
         # No arbitrary URL scheme enters the browser even when an adapter is injected.
         from urllib.parse import urlsplit
         parts = urlsplit(url)

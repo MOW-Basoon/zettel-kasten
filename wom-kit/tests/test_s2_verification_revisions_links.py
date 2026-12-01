@@ -103,12 +103,13 @@ class S2VerificationRevisionsLinksTests(unittest.TestCase):
         self.assertEqual(code, 0, plan)
         return relative, plan
 
-    def revision_write(self, zettel_id: str, relative: str, plan: dict) -> dict:
+    def revision_write(self, zettel_id: str, relative: str, plan: dict,
+                       revision_at: str = "2026-09-29T12:00:00Z") -> dict:
         args = ["zet-revision-write", str(self.root), "--zettel-id", zettel_id, "--proposal", relative,
                 "--expected-canonical-sha256", plan["canonical"]["sha256"],
                 "--expected-proposal-sha256", plan["proposal"]["sha256"],
                 "--expected-proposal-semantic-sha256", plan["proposal"]["semantic_sha256"],
-                "--expected-plan-digest", plan["plan_digest"], "--revision-at", "2026-09-29T12:00:00Z"]
+                "--expected-plan-digest", plan["plan_digest"], "--revision-at", revision_at]
         code, preview = self.run_cli(*args, "--dry-run")
         self.assertEqual(code, 0, preview)
         self.assertEqual(preview["status"], "ready_to_apply")

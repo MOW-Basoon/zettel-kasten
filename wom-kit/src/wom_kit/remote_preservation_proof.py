@@ -141,6 +141,7 @@ class PreservationVerifier:
         token = hashlib.sha256(_canonical(binding)).hexdigest()
         # Revalidate against remote mutation without downloading the bytes again.
         cached = self.proofs.get(token)
+        from_this_instance = cached is not None
         if cached is None and self.proof_store is not None and identity:
             cached = self.proof_store.load(binding)
         conditional = getattr(self.transport, "head_object_if_match", None)
@@ -155,7 +156,7 @@ class PreservationVerifier:
                 return {"state": "verified_match", "method": "conditional_head", "proof": cached}
             if check.get("state") != "changed":
                 return {"state": "verification_unavailable"}
-        elif cached is not None and cached.get("execution_sha256") == self.execution_sha256:
+        elif from_this_instance and cached.get("execution_sha256") == self.execution_sha256:
             # No validator available: reuse only in this explicit execution.
             return {"state": "verified_match", "method": "same_execution", "proof": cached}
         self.get_count += 1

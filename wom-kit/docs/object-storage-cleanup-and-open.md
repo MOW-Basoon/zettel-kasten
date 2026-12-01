@@ -1,5 +1,10 @@
 # Remote temporary-object disposal and opening
 
+For historical migration copies on a PC, use the migration workflow under
+`object-storage-offload`. It reconciles the original ledger and key map, verifies
+remote bytes and estimates the space recoverable in the selected folder.
+See the [PowerShell walkthrough](migration-offload.ko.md).
+
 `object-storage-cleanup` permanently removes an exactly selected remote copy
 after it has been qualified as unnecessary temporary material. There is no
 mandatory waiting period, backup copy or recovery promise. Objects with a

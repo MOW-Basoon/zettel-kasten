@@ -42,6 +42,7 @@ PROVEN_OPERATIONS = {
 NO_GIT_OUTPUT_OPERATIONS = frozenset({
     "git_backup", "object_storage_bytes_upload", "object_storage_bytes_offload",
     "object_storage_bytes_restore", "object_storage_bytes_preservation", "object_storage_open",
+    "migration_remote_verification", "migration_local_offload",
     "object_storage_remote_cleanup", "activity_cleanup", "system_cleanup", "ai_scratch_gc",
     "project_version_update", "runtime_skill_install", "runtime_skill_uninstall",
     "credential_lifecycle", "object_storage_credential_import",
