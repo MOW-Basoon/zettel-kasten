@@ -886,8 +886,8 @@ def project_runtime_policy_document(raw: bytes | None) -> dict[str, Any] | None:
         "runtime_root": ".zettel-kasten/runtimes/vX.Y.Z",
         "active_version_pin": ".zettel-kasten/installed-version.txt",
         "launcher": ".zettel-kasten/bin/archive.cmd",
-        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.70.json",
-        "supply_lock_sha256": "sha256:009e8f5a9bfbedf41e1ca72406cd9601d8d1da0efc0a47c9a1b1e78f746facd5",
+        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.71.json",
+        "supply_lock_sha256": "sha256:9062e8df22d9e0d31947366a342fabb455982110373683f383009db85ff0268f",
         "global_path_mutation": False,
     }
     if value != expected:

@@ -260,6 +260,8 @@ class ObjectStorageFormalAdoptionPlan:
     key_map_path: Path | None = None
     judgment_path: Path | None = None
     loaded_from_control: bool = False
+    only: str | None = None
+    max_objects: int | None = None
 
     @property
     def adoption_specs(self) -> tuple[FormalAdoptionSpec, ...]:
@@ -742,6 +744,8 @@ def plan_object_storage_formal_adoption(
         counts=counts,
         key_map_path=key_map_file,
         judgment_path=Path(judgment_path) if judgment_path is not None else None,
+        only=only,
+        max_objects=max_objects,
     )
 
 
@@ -1825,6 +1829,8 @@ def _fresh_revalidated(plan: ObjectStorageFormalAdoptionPlan) -> ObjectStorageFo
         provider_kind=plan.provider_kind,
         store_ref=plan.store_ref,
         judgment_path=plan.judgment_path,
+        only=plan.only,
+        max_objects=plan.max_objects,
     )
     if current.manifest is None or current.manifest.document() != plan.manifest.document():
         raise _fail("object_storage_adoption_plan_changed")
