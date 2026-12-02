@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -66,10 +67,11 @@ class MigrationOffloadTests(unittest.TestCase):
     def _write(path, rows):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
-    def run_command(self, *mode):
+    def run_command(self, *mode, only=None):
         output = io.StringIO()
+        selection = ["--all-sessions"] if only is None else ["--only", only]
         with redirect_stdout(output):
-            code = archive_cli.main(["object-storage-offload", str(self.root), "--all-sessions",
+            code = archive_cli.main(["object-storage-offload", str(self.root), *selection,
                 "--store-ref", self.old_ref, "--registered-store-ref", self.store_ref,
                 "--migration-root", str(self.source), "--migration-ledger", str(self.ledger),
                 "--migration-key-map", str(self.mapping), *mode, "--format", "json"])
@@ -133,6 +135,7 @@ class MigrationOffloadTests(unittest.TestCase):
         code, preview = self.run_command("--dry-run")
         self.assertEqual(code, 0, preview)
         self.assertEqual(preview["migration_folder"]["held_reasons"], {"protected_project_directory": 2})
+        self.assertEqual(preview["migration_folder"]["awaiting_remote_check_count"], 0)
 
     def test_local_note_link_is_protected_and_durable_objet_ref_is_not(self):
         notes = self.root / "zettels"
@@ -145,7 +148,7 @@ class MigrationOffloadTests(unittest.TestCase):
         self.assertEqual(result["migration_folder"]["held_reasons"], {"local_path_dependency": 1})
         self.assertEqual(result["migration_folder"]["awaiting_remote_check_count"], 1)
 
-    def verified_selection(self):
+    def remote_review(self, *, declared_matches=False, only=None):
         class Storage:
             reads = []
 
@@ -155,7 +158,10 @@ class MigrationOffloadTests(unittest.TestCase):
 
             def head_object(self, *, key, presence_only):
                 self.reads.append((key, presence_only))
-                body = b"owned original" if key == "originals/owned" else b"X" * len(b"declared original")
+                body = {"originals/owned": b"owned original",
+                        "originals/declared": b"declared original"}[key]
+                if key == "originals/declared" and not declared_matches:
+                    body = b"X" * len(body)
                 return {"presence_state": "present", "present": True, "verification_state": "complete",
                         "size": len(body), "checksum_sha256": hashlib.sha256(body).hexdigest()}
 
@@ -168,17 +174,21 @@ class MigrationOffloadTests(unittest.TestCase):
                            patch.object(broker, "_production_key_provider", return_value=approval_tests._KeyProvider())):
             dependency.start()
             self.addCleanup(dependency.stop)
-        code, plan = self.run_command("--dry-run", *flags)
+        code, plan = self.run_command("--dry-run", *flags, only=only)
         self.assertEqual(code, 0, plan)
         self.assertEqual(store.reads, [])
         code, checked = self.run_command("--approve", "--reviewed-by", "person:test",
-            "--expected-manifest-sha256", plan["plan_sha256"], *flags)
+            "--expected-manifest-sha256", plan["plan_sha256"], *flags, only=only)
         self.assertEqual(code, 0, checked)
+        return checked, flags[1:], store
+
+    def verified_selection(self):
+        checked, connection, store = self.remote_review()
         self.assertEqual(checked["migration_folder"]["verified_count"], 1)
         self.assertEqual(checked["migration_folder"]["held_reasons"], {"remote_checksum_mismatch": 1})
         self.assertEqual(sorted(store.reads), [("originals/declared", False), ("originals/owned", False)])
         self.assertEqual(len(list(self.source.iterdir())), 2)
-        return checked["selection_sha256"], flags[1:]
+        return checked["selection_sha256"], connection
 
     def test_approved_verification_reads_bytes_and_keeps_all_files(self):
         self.verified_selection()
@@ -187,6 +197,213 @@ class MigrationOffloadTests(unittest.TestCase):
         return ["object-storage-offload", str(self.root), "--store-ref", self.store_ref, "--apply-migration",
                 selection, "--expected-manifest-sha256", selection, "--approve", "--reviewed-by", "person:test",
                 *connection, "--format", "json"]
+
+    @staticmethod
+    def git(folder, *args):
+        result = subprocess.run(["git", "-C", str(folder.resolve()), "-c", "user.name=Test",
+                                 "-c", "user.email=test@example.invalid", *args],
+                                capture_output=True, text=True,
+                                env=services.wom_kit_project_update_git_environment())
+        if result.returncode:
+            raise AssertionError(f"git {args[0]} failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    def apply_review(self, checked, connection):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            archive_cli.main(self.apply_args(checked["selection_sha256"], connection))
+        return json.loads(output.getvalue())
+
+    def test_incomplete_parent_git_marker_allows_remote_read_and_excludes_local_copy(self):
+        # Source and archive are siblings in the same project, as in letter 189.
+        parent = self.source.parent
+        (parent / ".git").mkdir()
+        oid = "sha256:" + hashlib.sha256(b"declared original").hexdigest()
+        code, local = self.run_command("--dry-run", only=oid)
+        self.assertEqual(code, 0, local)
+        self.assertEqual(local["migration_folder"]["awaiting_remote_check_count"], 1)
+        hold = {"migration_git_inventory_unavailable": 1}
+        self.assertEqual(local["migration_folder"]["held_reasons"], hold)
+        self.assertEqual(local["git_protection"]["state"], "unavailable")
+        self.assertEqual(local["git_protection"]["reason_code"], "migration_git_inventory_unavailable")
+        self.assertIn("--verify-migration", " ".join(local["next_safe_actions"]))
+        self.assertIn("ls-files", " ".join(local["next_safe_actions"]))
+
+        checked, connection, store = self.remote_review(declared_matches=True, only=oid)
+        self.assertEqual(store.reads, [("originals/declared", False)])
+        folder = checked["migration_folder"]
+        self.assertEqual(folder["remote_verified_count"], 1)
+        self.assertEqual(folder["remote_verified_bytes"], len(b"declared original"))
+        self.assertEqual(folder["verified_count"], 0)
+        self.assertEqual(folder["verified_bytes"], 0)
+        self.assertEqual(folder["held_reasons"], hold)
+        self.assertIsNone(checked["selection_sha256"])
+        self.assertFalse((self.root / "profiles/local/migration-offload").exists())
+        self.assertFalse((self.root / "profiles/local/remote-byte-proofs").exists())
+        self.assertEqual((self.source / "declared.txt").read_bytes(), b"declared original")
+        self.assertEqual(list((parent / ".git").iterdir()), [])
+
+    def test_broken_nearest_marker_under_valid_repo_cannot_authorize_cleanup(self):
+        self.git(self.source.parent, "init", "-q")
+        nested_project = self.source.parent / "import-project"
+        (nested_project / ".git").mkdir(parents=True)
+        nested_source = nested_project / "migration"
+        self.source.rename(nested_source)
+        self.source = nested_source
+        checked, connection, store = self.remote_review()
+        self.assertEqual(sorted(store.reads), [("originals/declared", False), ("originals/owned", False)])
+        folder = checked["migration_folder"]
+        self.assertEqual(folder["remote_outcomes"], {"verified_match": 1, "checksum_mismatch": 1})
+        self.assertEqual(folder["held_reasons"], {"migration_git_inventory_unavailable": 2})
+        self.assertEqual(folder["verified_count"], 0)
+        self.assertEqual(self.apply_review(checked, connection)["planned_object_count"], 0)
+        self.assertEqual((self.source / "owned.txt").read_bytes(), b"owned original")
+        self.assertEqual((self.source / "declared.txt").read_bytes(), b"declared original")
+
+    def test_missing_index_in_committed_repository_is_uncertain(self):
+        self.git(self.source, "init", "-q")
+        self.git(self.source, "add", "--", "declared.txt")
+        self.git(self.source, "commit", "-q", "-m", "fixture")
+        (self.source / ".git/index").unlink()
+        code, local = self.run_command("--dry-run")
+        self.assertEqual(code, 0, local)
+        self.assertEqual(local["migration_folder"]["awaiting_remote_check_count"], 2)
+        self.assertEqual(local["migration_folder"]["held_reasons"], {"migration_git_inventory_unavailable": 2})
+        self.assertFalse((self.source / ".git/index").exists())
+
+    def test_removing_a_path_only_from_git_index_keeps_committed_copy_protected(self):
+        self.git(self.source, "init", "-q")
+        self.git(self.source, "add", "--", "declared.txt")
+        self.git(self.source, "commit", "-q", "-m", "fixture")
+        self.git(self.source, "rm", "--cached", "--", "declared.txt")
+        checked, _, _ = self.remote_review(declared_matches=True)
+        folder = checked["migration_folder"]
+        self.assertEqual(folder["held_reasons"], {"protected_project_directory": 1})
+        self.assertEqual(folder["remote_verified_count"], 2)
+        self.assertEqual(folder["verified_bytes"], len(b"owned original"))
+
+    def check_tracked_sibling(self):
+        self.git(self.source, "add", "--", "declared.txt")
+        checked, connection, store = self.remote_review(declared_matches=True)
+        self.assertEqual(sorted(store.reads), [("originals/declared", False), ("originals/owned", False)])
+        folder = checked["migration_folder"]
+        self.assertEqual(folder["remote_verified_count"], 2)
+        self.assertEqual(folder["verified_count"], 1)
+        self.assertEqual(folder["verified_bytes"], len(b"owned original"))
+        self.assertEqual(folder["held_reasons"], {"protected_project_directory": 1})
+        if os.name == "nt":
+            services.index_archive(self.root)
+            self.assertEqual(self.apply_review(checked, connection)["deleted_count"], 1)
+            self.assertFalse((self.source / "owned.txt").exists())
+        self.assertEqual((self.source / "declared.txt").read_bytes(), b"declared original")
+
+    def test_normal_git_protects_tracked_sibling(self):
+        self.git(self.source.parent, "init", "-q")
+        self.check_tracked_sibling()
+
+    def test_outer_index_protection_survives_nested_repo_and_alternate_index_environment(self):
+        self.git(self.source.parent, "init", "-q")
+        self.git(self.source, "add", "--", "declared.txt")
+        self.git(self.source, "init", "-q")
+        alternate_index = self.source.parent / "alternate.index"
+        previous = os.environ.get("GIT_INDEX_FILE")
+        os.environ["GIT_INDEX_FILE"] = str(alternate_index)
+        try:
+            code, preview = self.run_command("--dry-run")
+        finally:
+            if previous is None:
+                os.environ.pop("GIT_INDEX_FILE")
+            else:
+                os.environ["GIT_INDEX_FILE"] = previous
+        self.assertEqual(code, 0, preview)
+        self.assertEqual(preview["migration_folder"]["held_reasons"], {"protected_project_directory": 1})
+        self.assertEqual(preview["migration_folder"]["awaiting_remote_check_count"], 2)
+        self.assertFalse(alternate_index.exists())
+
+    def test_linked_worktree_protects_tracked_sibling(self):
+        repo = self.source.parent / "main"
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        self.git(repo, "commit", "-q", "--allow-empty", "-m", "fixture")
+        worktree = self.source.parent / "linked"
+        self.git(repo, "worktree", "add", "-q", "--detach", str(worktree))
+        self.assertTrue((worktree / ".git").is_file())
+        self.source.rename(worktree / "migration")
+        self.source = worktree / "migration"
+        self.check_tracked_sibling()
+
+    @unittest.skipUnless(os.name == "nt", "uses Windows handle-bound file removal")
+    def test_corrupt_git_index_after_remote_review_protects_old_selection(self):
+        services.index_archive(self.root)
+        self.git(self.source, "init", "-q")
+        checked, connection, _ = self.remote_review()
+        self.assertEqual(checked["migration_folder"]["verified_count"], 1)
+        (self.source / ".git/index").write_bytes(b"unreadable index")
+        result = self.apply_review(checked, connection)
+        self.assertEqual(result["deleted_count"], 0)
+        self.assertEqual(result["held_reasons"], {"migration_git_inventory_unavailable": 1})
+        self.assertEqual((self.source / "owned.txt").read_bytes(), b"owned original")
+
+    def test_private_selection_is_blocked_when_archive_git_boundary_becomes_uncertain(self):
+        checked, connection, _ = self.remote_review(declared_matches=True)
+        self.assertEqual(checked["migration_folder"]["verified_count"], 2)
+        (self.source.parent / ".git").mkdir()
+        result = self.apply_review(checked, connection)
+        self.assertEqual(result["state"], "blocked")
+        self.assertFalse(result.get("deleted_count", 0))
+        for name in ("declared", "owned"):
+            self.assertEqual((self.source / (name + ".txt")).read_bytes(), (name + " original").encode())
+
+    @unittest.skipUnless(os.name == "nt", "uses Windows handle-bound file removal")
+    def test_git_add_during_last_remote_read_keeps_newly_tracked_copy(self):
+        from wom_kit.remote_preservation_proof import PreservationVerifier
+
+        services.index_archive(self.root)
+        self.git(self.source, "init", "-q")
+        checked, connection, _ = self.remote_review()
+        self.assertEqual(checked["migration_folder"]["verified_count"], 1)
+        verify = PreservationVerifier.verify
+        staged = []
+
+        def finish_remote_read(verifier, **kwargs):
+            observation = verify(verifier, **kwargs)
+            if verifier.execution_sha256 == checked["selection_sha256"]:
+                self.git(self.source, "add", "--", "owned.txt")
+                staged.append(kwargs["key"])
+            return observation
+
+        with patch.object(PreservationVerifier, "verify", finish_remote_read):
+            result = self.apply_review(checked, connection)
+        self.assertEqual(staged, ["originals/owned"])
+        self.assertEqual(result["deleted_count"], 0)
+        self.assertEqual(result["held_reasons"], {"protected_project_directory": 1})
+        self.assertEqual((self.source / "owned.txt").read_bytes(), b"owned original")
+
+    @unittest.skipUnless(os.name == "nt", "uses Windows handle-bound file removal")
+    def test_git_tracking_during_pending_native_delete_restores_original_copy(self):
+        from wom_kit import legacy_cleanup_bound_delete as bound
+
+        services.index_archive(self.root)
+        self.git(self.source, "init", "-q")
+        blob = self.git(self.source, "hash-object", "-w", "--", "owned.txt")
+        checked, connection, _ = self.remote_review()
+        digest = bound._windows_digest_handle
+        staged = []
+
+        def observe_held_file(handle, approved, *, expected_link_count):
+            result = digest(handle, approved, expected_link_count=expected_link_count)
+            if expected_link_count == 0 and not staged:
+                # The original bytes were stored before this handle denied new opens.
+                self.git(self.source, "update-index", "--add", "--cacheinfo", "100644", blob, "owned.txt")
+                staged.append(blob)
+            return result
+
+        with patch.object(bound, "_windows_digest_handle", observe_held_file):
+            result = self.apply_review(checked, connection)
+        self.assertEqual(staged, [blob])
+        self.assertEqual(result["deleted_count"], 0)
+        self.assertEqual(result["held_reasons"], {"protected_project_directory": 1})
+        self.assertEqual((self.source / "owned.txt").read_bytes(), b"owned original")
 
     @unittest.skipUnless(os.name == "nt", "uses Windows handle-bound file removal")
     def test_replacement_between_review_and_cleanup_is_retained(self):
