@@ -114056,6 +114056,12 @@ class _WomKitProjectUpdateDirectoryGuard:
                     ("file_index_low", wintypes.DWORD),
                 ]
 
+            class FileIdInfo(ctypes.Structure):
+                _fields_ = [
+                    ("volume_serial", ctypes.c_uint64),
+                    ("file_id", ctypes.c_ubyte * 16),
+                ]
+
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CreateFileW.argtypes = [
                 wintypes.LPCWSTR,
@@ -114072,10 +114078,15 @@ class _WomKitProjectUpdateDirectoryGuard:
                 ctypes.POINTER(ByHandleFileInformation),
             ]
             kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+            kernel32.GetFileInformationByHandleEx.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+            ]
+            kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.restype = wintypes.BOOL
             self._kernel32 = kernel32
             self._info_type = ByHandleFileInformation
+            self._file_id_type = FileIdInfo
 
     @staticmethod
     def _key(path: Path) -> str:
@@ -114161,22 +114172,36 @@ class _WomKitProjectUpdateDirectoryGuard:
                 handle,
                 ctypes.byref(info),
             )
+            volume = int(info.volume_serial)
+            file_index = (info.file_index_high << 32) | info.file_index_low
+            # Starting in 3.12, Windows lstat uses the full FILE_ID_INFO
+            # when supported. A ReFS 64-bit file index can differ entirely.
+            if succeeded and sys.version_info >= (3, 12):
+                full = self._file_id_type()
+                if self._kernel32.GetFileInformationByHandleEx(
+                    handle, 18, ctypes.byref(full), ctypes.sizeof(full)
+                ):
+                    volume = int(full.volume_serial)
+                    file_index = int.from_bytes(bytes(full.file_id), "little")
+                elif ctypes.get_last_error() not in {1, 50, 87}:
+                    # Only unsupported information classes permit the legacy
+                    # identity. A transient I/O or permission error blocks use.
+                    succeeded = False
         except (OSError, TypeError, ValueError):
             succeeded = False
-        if not succeeded:
+        if not succeeded or not file_index:
             return {
                 "state": "unavailable",
                 "reason_code": (
                     "project_update_directory_guard_handle_observation_unavailable"
                 ),
             }
-        file_index = (info.file_index_high << 32) | info.file_index_low
         return {
             "state": "passed",
             "reason_code": "verified",
             "value": (
                 int(info.attributes),
-                (int(info.volume_serial), int(file_index)),
+                (volume, file_index),
             ),
         }
 

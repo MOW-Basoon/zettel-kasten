@@ -1,3 +1,4 @@
+import ctypes
 import os
 import sys
 import tempfile
@@ -16,6 +17,41 @@ from wom_kit import archive_services
 
 
 class V0419LockObservationTests(unittest.TestCase):
+    @unittest.skipUnless(
+        os.name == "nt" and sys.version_info >= (3, 12), "Windows 128-bit stat identity"
+    )
+    def test_directory_guard_uses_all_file_id_bits_and_requires_observation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard = archive_services._WomKitProjectUpdateDirectoryGuard(root)
+            self.addCleanup(guard.close)
+            self.assertTrue(guard.hold(root))
+            handle = guard.retained_windows_handle(root)
+            volume = (1 << 55) + 17
+            inode = (1 << 92) + 29
+
+            def read_full_id(actual_handle, info_class, buffer, size):
+                self.assertEqual((actual_handle, info_class), (handle, 18))
+                self.assertEqual(size, ctypes.sizeof(guard._file_id_type))
+                record = ctypes.cast(buffer, ctypes.POINTER(guard._file_id_type)).contents
+                record.volume_serial = volume
+                record.file_id[:] = inode.to_bytes(16, "little")
+                return True
+
+            with mock.patch.object(
+                guard._kernel32, "GetFileInformationByHandleEx", side_effect=read_full_id
+            ):
+                attrs, identity = guard._windows_handle_information(handle)
+                self.assertTrue(attrs & 0x10)
+                self.assertEqual(identity, (volume, inode))
+            with (
+                mock.patch.object(
+                    guard._kernel32, "GetFileInformationByHandleEx", return_value=False
+                ),
+                mock.patch.object(ctypes, "get_last_error", return_value=5),
+            ):
+                self.assertEqual(guard.held_observation(root)["state"], "unavailable")
+
     @unittest.skipUnless(os.name == "nt", "Windows retained handle only")
     def test_directory_guard_borrows_only_active_exact_handle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

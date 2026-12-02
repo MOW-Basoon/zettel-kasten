@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.69 - 2026-12-02
+
+- Verify historical R2 migration copies, review physical storage totals, and remove only approved local copies. See the [release scope](wom-kit/docs/releases/v0.4.69.md).
+
 ## v0.4.68 - 2026-10-07
 
 - Beta letter 186: a real objet-capture receipt keeps its approval reference inside the operation approval receipt (`exact_human_approval.exact_human_approval`); the selector read one level too high and attributed no real capture receipt, by approval (v0.4.67 route) or by session (since the session selector was written). The nested reference is now read; `object-storage-scope-list --approval-id` and `--this-session` attribute captured objets.
