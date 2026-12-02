@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -407,16 +407,24 @@ class MigrationOffloadTests(unittest.TestCase):
     def test_direct_owner_review_with_alternate_index_environment_remains_held(self):
         owner, _, copy, oid = self.owner_review_fixture()
         alternate = owner / "alternate.index"
+        with self.use_alternate_index(alternate):
+            self.assert_owner_review_held(copy, oid, self.owner_review_options(copy, owner))
+        self.assertFalse(alternate.exists())
+
+    @staticmethod
+    @contextmanager
+    def use_alternate_index(alternate):
+        # Replacing all of os.environ also drops unrelated empty values from
+        # the Windows environment inherited by later native Git processes.
         saved = os.environ.get("GIT_INDEX_FILE")
         os.environ["GIT_INDEX_FILE"] = str(alternate)
         try:
-            self.assert_owner_review_held(copy, oid, self.owner_review_options(copy, owner))
+            yield
         finally:
             if saved is None:
                 os.environ.pop("GIT_INDEX_FILE")
             else:
                 os.environ["GIT_INDEX_FILE"] = saved
-        self.assertFalse(alternate.exists())
 
     def test_owner_review_checks_index_of_registered_linked_worktree(self):
         owner, marker, _, oid = self.owner_review_fixture()
@@ -449,6 +457,24 @@ class MigrationOffloadTests(unittest.TestCase):
         options = self.owner_review_options(copy, owner, owner / "unavailable-related-worktree")
         self.assert_owner_review_held(copy, oid, options)
 
+    def test_owner_review_holds_repository_using_an_alternate_object_database(self):
+        from wom_kit import migration_project_evidence
+
+        owner, marker, copy, oid = self.owner_review_fixture()
+        donor = owner / "object-donor"
+        donor.mkdir()
+        self.git(donor, "init", "-q")
+        blob = self.git(donor, "hash-object", "-w", "--", str(copy.resolve()))
+        alternates = owner / ".git/objects/info/alternates"
+        alternates.write_bytes(os.fsencode((donor / ".git/objects").resolve().as_posix()) + b"\n")
+        self.assertEqual(self.git(owner, "cat-file", "-t", blob), "blob")
+        with self.assertRaisesRegex(ValueError, "^migration_git_review_evidence_unavailable$"):
+            migration_project_evidence.project_evidence(
+                marker.parent.resolve(), self.root.resolve(), copy.resolve(), (owner.resolve(),))
+        self.assert_owner_review_held(copy, oid, self.owner_review_options(copy, owner))
+        self.assertEqual(self.git(owner, "cat-file", "-t", blob), "blob")
+        self.assertEqual(list(marker.iterdir()), [])
+
     def test_declared_external_git_metadata_with_project_worktree_cannot_clear_a_tracked_copy(self):
         owner, marker, copy, oid = self.owner_review_fixture(with_outer_repository=False)
         self.pinned_project(marker.parent)
@@ -462,6 +488,47 @@ class MigrationOffloadTests(unittest.TestCase):
         self.git(marker.parent, *command, "add", "--", relative)
         self.assertEqual(self.git(marker.parent, *command, "ls-files", "--", relative), relative)
         self.assert_owner_review_held(copy, oid, self.owner_review_options(copy, external))
+
+    def test_declared_worktree_protects_separate_common_and_linked_administration(self):
+        from wom_kit import migration_project_evidence
+
+        owner, marker, copy, oid = self.owner_review_fixture()
+        body = copy.read_bytes()
+        copy.unlink()
+        worktree = owner / "related"
+        worktree.mkdir()
+        admin = self.source / "repository-state"
+        self.git(worktree, "init", "-q", "--separate-git-dir", str(admin.resolve()))
+        self.git(worktree, "commit", "-qm", "main checkout", "--allow-empty")
+        linked = owner / "linked"
+        self.git(worktree, "worktree", "add", "-q", "--detach", str(linked.resolve()))
+        self.git(linked, "commit", "-qm", "linked checkout", "--allow-empty")
+        private = Path(self.git(linked, "rev-parse", "--absolute-git-dir")).resolve()
+        self.assertNotEqual(private, admin.resolve())
+        self.assertEqual(Path(self.git(linked, "rev-parse", "--path-format=absolute",
+                                       "--git-common-dir")).resolve(), admin.resolve())
+        for path, related in ((admin / "info/exclude", worktree),
+                              (private / "COMMIT_EDITMSG", linked)):
+            with self.subTest(administration_file=path.name):
+                self.assertTrue(path.is_file())
+                previous = path.read_bytes()
+                path.write_bytes(body)
+                try:
+                    with self.assertRaisesRegex(ValueError, "^migration_git_review_administration$"):
+                        migration_project_evidence.project_evidence(
+                            marker.parent.resolve(), self.root.resolve(), path.resolve(), (related.resolve(),))
+                    checked, _, store = self.remote_review(
+                        declared_matches=True, only=oid, review_options=self.owner_review_options(path, related))
+                    self.assertEqual(checked["migration_folder"]["remote_verified_count"], 1, checked)
+                    self.assertEqual(checked["migration_folder"]["verified_count"], 0, checked)
+                    self.assertEqual(checked["migration_folder"]["held_count"], 1)
+                    self.assertIsNone(checked["selection_sha256"])
+                    self.assertEqual(store.reads, [("originals/declared", False)])
+                    self.assertEqual(path.read_bytes(), body)
+                    self.assertEqual(self.git(related, "rev-parse", "--is-inside-work-tree"), "true")
+                    self.assertEqual(list(marker.iterdir()), [])
+                finally:
+                    path.write_bytes(previous)
 
     def test_owner_review_honors_existing_local_only_note_dependency(self):
         owner, _, copy, oid = self.owner_review_fixture()
@@ -676,24 +743,94 @@ class MigrationOffloadTests(unittest.TestCase):
         self.git(self.source.parent, "init", "-q")
         self.check_tracked_sibling()
 
-    def test_outer_index_protection_survives_nested_repo_and_alternate_index_environment(self):
+    def test_bulk_review_protects_bare_git_files_from_inside_or_above_admin_directory(self):
+        export = self.source
+        repo = export / "repository-state"
+        self.git(export, "init", "-q", "--bare", str(repo.resolve()))
+        copy = export / "declared.txt"
+        body = copy.read_bytes()
+        copy.unlink()
+        original = repo / "info/exclude"
+        self.assertTrue(original.is_file())
+        original.write_bytes(body)
+        oid = "sha256:" + hashlib.sha256(body).hexdigest()
+        for source in (export, repo / "info"):
+            with self.subTest(source=source.name):
+                self.source = source
+                reviewed, _, store = self.remote_review(declared_matches=True, only=oid)
+                folder = reviewed["migration_folder"]
+                self.assertEqual(folder["remote_verified_count"], 1, reviewed)
+                self.assertEqual(folder["held_reasons"], {"protected_project_directory": 1}, reviewed)
+                self.assertEqual(folder["verified_count"], 0)
+                self.assertEqual(store.reads, [("originals/declared", False)])
+                self.assertEqual(original.read_bytes(), body)
+                self.assertEqual(self.git(repo, "rev-parse", "--is-bare-repository"), "true")
+
+    def test_bulk_review_holds_files_in_gitlink_even_when_scan_starts_below_it(self):
+        owner = self.source.parent
+        self.git(owner, "init", "-q")
+        self.git(owner, "commit", "-qm", "parent history", "--allow-empty")
+        commit = self.git(owner, "rev-parse", "HEAD")
+        self.git(owner, "update-index", "--add", "--cacheinfo", "160000", commit, self.source.name)
+        below = self.source / "data"
+        below.mkdir()
+        physical = (self.source / "declared.txt").rename(below / "declared.txt")
+        oid = "sha256:" + hashlib.sha256(physical.read_bytes()).hexdigest()
+        for source in (self.source, below):
+            with self.subTest(source=source.name):
+                self.source = source
+                checked, _, _ = self.remote_review(declared_matches=True, only=oid)
+                folder = checked["migration_folder"]
+                self.assertEqual(folder["remote_verified_count"], 1)
+                self.assertEqual(folder["verified_count"], 0)
+                self.assertEqual(folder["held_reasons"], {"protected_project_directory": 1})
+                self.assertEqual(physical.read_bytes(), b"declared original")
+
+    def test_outer_index_protection_survives_nested_repository(self):
         self.git(self.source.parent, "init", "-q")
         self.git(self.source, "add", "--", "declared.txt")
         self.git(self.source, "init", "-q")
-        alternate_index = self.source.parent / "alternate.index"
-        previous = os.environ.get("GIT_INDEX_FILE")
-        os.environ["GIT_INDEX_FILE"] = str(alternate_index)
-        try:
-            code, preview = self.run_command("--dry-run")
-        finally:
-            if previous is None:
-                os.environ.pop("GIT_INDEX_FILE")
-            else:
-                os.environ["GIT_INDEX_FILE"] = previous
+        code, preview = self.run_command("--dry-run")
         self.assertEqual(code, 0, preview)
         self.assertEqual(preview["migration_folder"]["held_reasons"], {"protected_project_directory": 1})
         self.assertEqual(preview["migration_folder"]["awaiting_remote_check_count"], 2)
-        self.assertFalse(alternate_index.exists())
+
+    def alternate_index_tracking_owned_copy(self):
+        path = self.source.parent / "alternate.index"
+        self.git(self.source, "add", "--", "owned.txt")
+        self.assertEqual(self.git(self.source, "ls-files", "--", "owned.txt"), "owned.txt")
+        shutil.copyfile(self.source / ".git/index", path)
+        self.git(self.source, "rm", "--cached", "--", "owned.txt")
+        self.assertEqual(self.git(self.source, "ls-files", "--", "owned.txt"), "")
+        return path
+
+    def test_bulk_review_with_ambient_alternate_git_index_preserves_every_copy(self):
+        self.git(self.source, "init", "-q")
+        alternate_index = self.alternate_index_tracking_owned_copy()
+        before = alternate_index.read_bytes()
+        with self.use_alternate_index(alternate_index):
+            checked, _, _ = self.remote_review(declared_matches=True)
+        folder = checked["migration_folder"]
+        self.assertEqual(folder["held_reasons"], {"migration_git_inventory_unavailable": 2})
+        self.assertEqual(folder["remote_verified_count"], 2)
+        self.assertEqual(folder["verified_count"], 0)
+        self.assertEqual((self.source / "declared.txt").read_bytes(), b"declared original")
+        self.assertEqual((self.source / "owned.txt").read_bytes(), b"owned original")
+        self.assertEqual(alternate_index.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "nt", "uses Windows handle-bound file removal")
+    def test_bulk_approval_stops_if_git_index_environment_changes_after_selection(self):
+        services.index_archive(self.root)
+        self.git(self.source, "init", "-q")
+        alternate_index = self.alternate_index_tracking_owned_copy()
+        before = alternate_index.read_bytes()
+        checked, connection, _ = self.remote_review()
+        self.assertEqual(checked["migration_folder"]["verified_count"], 1)
+        with self.use_alternate_index(alternate_index):
+            result = self.apply_review(checked, connection)
+        self.assertEqual(result.get("deleted_count", 0), 0, result)
+        self.assertEqual((self.source / "owned.txt").read_bytes(), b"owned original")
+        self.assertEqual(alternate_index.read_bytes(), before)
 
     def test_linked_worktree_protects_tracked_sibling(self):
         repo = self.source.parent / "main"

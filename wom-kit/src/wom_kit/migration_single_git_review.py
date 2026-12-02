@@ -11,11 +11,13 @@ def _unavailable():
 
 
 def observe(archive, source, candidate, repositories):
-    from .migration_offload import _worktree_tracked_files
+    from .migration_offload import _git_admin_directory, _worktree_tracked_files
     from .migration_project_evidence import project_evidence
 
     empty = []
     for directory in (candidate.parent, *candidate.parent.parents):
+        if _git_admin_directory(directory):
+            raise _unavailable()
         marker = directory / ".git"
         try:
             info = marker.lstat()

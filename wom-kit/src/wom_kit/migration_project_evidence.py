@@ -49,14 +49,15 @@ def _environment_supported():
     # Scrubbing an alternate index before inspection could hide an owner's staged file.
     redirects = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_PARAMETERS",
-                 "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CEILING_DIRECTORIES"}
+                 "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+                 "GIT_CEILING_DIRECTORIES"}
     _require(not redirects.intersection(key.upper() for key in os.environ))
-    # Desktop shells can inject HTTP credentials. Only transport settings are irrelevant here.
+    # Transport settings and the safe-directory allowlist do not redirect an index or worktree.
     count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
     _require(0 <= count <= 256)
     for number in range(count):
         name = os.environ.get(f"GIT_CONFIG_KEY_{number}", "").lower()
-        _require(name.startswith(("credential.", "http.")))
+        _require(name == "safe.directory" or name.startswith(("credential.", "http.")))
 
 
 def _project_pin(project, mirror):
@@ -87,13 +88,23 @@ def _project_pin(project, mirror):
     return {"tag": tag, "commit": commit, "runtime_receipt": inspected["receipt_sha256"]}
 
 
-def _worktree_layout(root):
+def _worktree_layout(root, protected_paths):
     _, raw = _git(root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir",
                   "--git-common-dir", "--git-path", "index")
     rows = raw.splitlines()
     _require(len(rows) == 4)
     top, admin, common = (_safe_absolute(os.fsdecode(row)) for row in rows[:3])
     _require(root == top and admin.is_dir() and common.is_dir())
+    # A separate gitdir can have any name and be physically inside the export.
+    # Its refs, objects and worktree control files are never migration copies.
+    if any(path.is_relative_to(directory) for path in protected_paths for directory in (admin, common)):
+        raise ValueError("migration_git_review_administration")
+    # An alternate object database may itself be inside the migration folder.
+    # Until the full chain can be bound, the owner cannot certify this scope.
+    objects = _safe_absolute(common / "objects")
+    _require(objects.is_dir())
+    for name in ("alternates", "http-alternates"):
+        _require(not _present(objects / "info" / name))
     index = Path(os.fsdecode(rows[3]))
     _require(index == admin / "index")
     for lock in (admin / "HEAD.lock", common / "packed-refs.lock", admin / "index.lock"):
@@ -173,20 +184,23 @@ def project_evidence(project: Path, archive: Path, candidate: Path, related_work
             pin = _project_pin(project, mirror)
         owners = {}
         visited = set()
+        protected_paths = (candidate, check_path) if check_path is not None else (candidate,)
         for root in sorted(roots):
-            _, common, _ = _worktree_layout(root)
+            _, common, _ = _worktree_layout(root, protected_paths)
             if (root, common) in visited:
                 continue
             for registered in sorted(_registered_roots(root)):
-                _, actual_common, index = _worktree_layout(registered)
+                admin, actual_common, index = _worktree_layout(registered, protected_paths)
                 _require(actual_common == common)
                 visited.add((registered, common))
                 owners[registered] = _check_owner(registered, index, check_path or candidate)
+                owners[registered]["admin_identity"] = activity._directory_state(admin)["identity"]
+                owners[registered]["common_identity"] = activity._directory_state(common)["identity"]
         _require(pin or any(candidate.is_relative_to(owner) for owner in owners))
         return {"project_pin": pin, "worktree_count": len(owners),
                 "worktrees_sha256": activity.digest([owners[root] for root in sorted(owners)])}
     except ValueError as error:
-        if str(error) == "migration_git_review_tracked":
+        if str(error) in {"migration_git_review_tracked", "migration_git_review_administration"}:
             raise
         raise ValueError(UNAVAILABLE) from None
     except (OSError, RuntimeError, UnicodeError):

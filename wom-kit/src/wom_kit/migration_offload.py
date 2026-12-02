@@ -1,6 +1,7 @@
 """Review and offload exact local migration copies with proven remote bytes."""
 from __future__ import annotations
 
+import glob
 import os
 import re
 import stat
@@ -36,15 +37,38 @@ def _normalized(text):
     return unicodedata.normalize("NFC", unquote(text)).casefold()
 
 
+def _git_admin_directory(directory):
+    """Recognize Git's administration layout even outside a directory named .git."""
+    def present(name):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    try:
+        # A bare or separate Git directory has HEAD, objects and refs. Linked
+        # worktree admin directories instead point to their common repository.
+        if present("HEAD"):
+            return any(present(name) for name in ("objects", "refs", "packed-refs", "commondir", "gitdir"))
+        return ((present("objects") and present("refs"))
+                or (present("commondir") and present("gitdir")))
+    except OSError:
+        # A partially unreadable directory cannot be ruled out as Git-owned.
+        return True
+
+
 def _protected_directory(path, source, cache):
     """Keep nested projects and administration folders out of an export."""
-    if path == source:
-        return None
     if path not in cache:
+        if path == source:
+            cache[path] = "git" if any(_git_admin_directory(p) for p in (source, *source.parents)) else None
+            return cache[path]
         parent = _protected_directory(path.parent, source, cache)
         if parent == "archive" or os.path.lexists(path / "archive.yml"):
             cache[path] = "archive"
-        elif parent == "git" or path.name.casefold() == ".git" or os.path.lexists(path / ".git"):
+        elif (parent == "git" or path.name.casefold() == ".git" or os.path.lexists(path / ".git")
+              or _git_admin_directory(path)):
             cache[path] = "git"
         else:
             cache[path] = None
@@ -53,8 +77,10 @@ def _protected_directory(path, source, cache):
 
 def _tracked_files(source, *, path=None):
     """Keep tracked files from every enclosing worktree, even across nested markers."""
+    from .migration_project_evidence import _environment_supported
     tracked = set()
     try:
+        _environment_supported()
         for directory in (source, *source.parents):
             try:
                 marker = os.lstat(directory / ".git")
@@ -64,7 +90,7 @@ def _tracked_files(source, *, path=None):
                     getattr(marker, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 raise MigrationOffloadError("migration_git_inventory_unavailable")
             tracked.update(_worktree_tracked_files(directory, path or source))
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         raise MigrationOffloadError("migration_git_inventory_unavailable") from None
     return tracked
 
@@ -75,7 +101,7 @@ def _worktree_tracked_files(directory, target):
 
     def git(*args):
         return subprocess.run(
-            ["git", "--literal-pathspecs", "--no-optional-locks", "-c", "core.fsmonitor=false",
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
              "-C", str(directory), *args], env=env, stdin=subprocess.DEVNULL,
             capture_output=True, timeout=30, creationflags=noninteractive_creationflags(),
         )
@@ -87,9 +113,15 @@ def _worktree_tracked_files(directory, target):
     index = Path(os.fsdecode(lines[1]))
     if not index.is_absolute() or os.path.lexists(str(index) + ".lock"):
         raise MigrationOffloadError(unavailable)
-    head = git("rev-parse", "--verify", "--quiet", "HEAD")
+    head = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     if head.returncode not in (0, 1):
         raise MigrationOffloadError(unavailable)
+    if head.returncode == 1:
+        branch = git("symbolic-ref", "-q", "HEAD")
+        ref = os.fsdecode(branch.stdout.rstrip(b"\r\n"))
+        if (branch.returncode or not ref.startswith("refs/heads/")
+                or git("show-ref", "--verify", "--quiet", ref).returncode != 1):
+            raise MigrationOffloadError(unavailable)
     try:
         index_info = os.lstat(index)
     except FileNotFoundError:
@@ -101,10 +133,20 @@ def _worktree_tracked_files(directory, target):
             raise MigrationOffloadError(unavailable)
     # Stage-only entries and files staged for removal both remain protected.
     tree = ["--with-tree=HEAD"] if head.returncode == 0 else []
-    result = git("ls-files", "-z", *tree, "--", target.relative_to(directory).as_posix())
+    relative = target.relative_to(directory)
+    specs = [":(icase,literal)" + relative.as_posix()]
+    for ancestor in relative.parents:
+        if ancestor.parts:
+            # A wildcard matches immediate entries with this prefix without
+            # traversing the sibling trees. Filter their exact names below.
+            escaped = glob.escape(ancestor.as_posix().replace("\\", "\\\\"))
+            specs.append(":(icase,glob)" + escaped + "*")
+    result = git("ls-files", "-z", *tree, "--", *specs)
     if result.returncode:
         raise MigrationOffloadError(unavailable)
-    return {directory / os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
+    entries = (directory / os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
+    ancestors = set(target.parents)
+    return {path for path in entries if path.is_relative_to(target) or path in ancestors}
 
 
 def _protected_source(root, source):
@@ -201,7 +243,7 @@ def protect_local_references(root, inventory):
                 reason = "local_alternate_streams" if streams else None
         if reason:
             held.append({**item, "reason": reason})
-        elif tracked is None or path in tracked or nested == "git":
+        elif tracked is None or path in tracked or any(p in tracked for p in path.parents) or nested == "git":
             git_reason = "migration_git_inventory_unavailable" if tracked is None else "protected_project_directory"
             held.append({**item, "reason": git_reason, "remote_check_only": True})
         else:
@@ -726,7 +768,7 @@ def _revalidate_git_for_deletion(source, path, *, root=None, evidence=None):
         tracked = _tracked_files(path.parent, path=path)
     except MigrationOffloadError as error:
         raise LegacyCleanupBoundDeleteError(error.code) from None
-    if path in tracked or _protected_directory(path.parent, source, {}):
+    if tracked or _protected_directory(path.parent, source, {}):
         raise LegacyCleanupBoundDeleteError("protected_project_directory")
 
 
