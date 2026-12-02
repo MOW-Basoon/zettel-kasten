@@ -1081,8 +1081,8 @@
     {
       "source": "docs/releases/v0.4.69.md",
       "packaged": "release-notes/v0.4.69.md",
-      "bytes": 2587,
-      "sha256": "f61bb43bdc11c3de52b5c82ea1881b2280589a6016a15a60d850076dcd08dccb"
+      "bytes": 2758,
+      "sha256": "2670c493966e3c5e0539123f42d8cfeab17c486420d27f3bc64512d2f95ef256"
     }
   ]
 }
