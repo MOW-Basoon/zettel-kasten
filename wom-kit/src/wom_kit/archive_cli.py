@@ -19137,7 +19137,12 @@ def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str
              "--migration-key-map and --registered-store-ref. Keep --store-ref set to the historical upload label."]
             if reason_code == "object_storage_offload_setup_evidence_missing" else
             ["Repeat --verify-migration from the original folder and compare the new held counts before approving."]
-            if reason_code.startswith("migration_adoption_") else None
+            if reason_code.startswith("migration_adoption_") else
+            ["Ask the project owner which Git repositories and linked worktrees may cover this file, "
+             "including separate Git directories and indexes. Keep the copy while that scope is unknown.",
+             "After writers are stopped and the owner confirms the full scope, use --only with --review-git-copy "
+             "and --related-git-worktree for each additional repository, then preview again."]
+            if reason_code.startswith("migration_git_review_") else None
         ),
     )
 
@@ -19163,6 +19168,14 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
     migration_inputs = [getattr(args, key, None) for key in
                         ("migration_root", "migration_ledger", "migration_key_map", "registered_store_ref")]
     verify_migration = bool(getattr(args, "verify_migration", False))
+    review_copy = getattr(args, "review_git_copy", None)
+    related = getattr(args, "related_git_worktree", None) or ()
+    complete = getattr(args, "affirm_git_scope_complete", False)
+    quiescent = getattr(args, "affirm_external_writers_quiescent", False)
+    if any((review_copy, related, complete, quiescent)) and not (
+        review_copy and args.only and all(migration_inputs) and complete and quiescent
+    ):
+        return _object_storage_offload_cli_error(args, "migration_git_review_scope_incomplete")
     ledger_fields = [getattr(args, field, None) for field in ("migration_sha256_field", "migration_size_field")]
     if any(field is not None for field in ledger_fields) and not all(migration_inputs):
         return _object_storage_offload_cli_error(args, "migration_scope_invalid")
@@ -19196,7 +19209,9 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
             inventory = migration_offload.match_inventory(args.archive_root, folder=args.migration_root,
                 ledgers=args.migration_ledger, key_map=args.migration_key_map, old_ref=args.store_ref,
                 store_ref=args.registered_store_ref, provider=args.provider_kind, only=args.only,
-                sha256_field=ledger_fields[0] or "sha256", size_field=ledger_fields[1] or "bytes", progress=progress)
+                sha256_field=ledger_fields[0] or "sha256", size_field=ledger_fields[1] or "bytes", progress=progress,
+                review_copy=review_copy, related_worktrees=tuple(related), git_scope_complete=complete,
+                writers_quiescent=quiescent)
             if verify_migration:
                 factory = _object_storage_live_transport_factory(args,
                     invalid=lambda: migration_offload.MigrationOffloadError("migration_connection_invalid"),
@@ -19345,6 +19360,9 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
     if output_format == "json":
         print_json(result)
         return
+    if result.get("reviewed_copy"):
+        print(f"Selected file in the migration folder: {result['reviewed_copy']}")
+        print(f"Selected object ID: {result.get('reviewed_object_id')}")
     if result.get("state") == "local_inventory_matched":
         folder = result["migration_folder"]
         managed = result["managed_folder"]
@@ -42944,6 +42962,14 @@ def build_parser() -> argparse.ArgumentParser:
     object_storage_offload_parser.add_argument("--migration-sha256-field", help="SHA-256 field in the selected ledger (default: sha256).")
     object_storage_offload_parser.add_argument("--migration-size-field", help="Byte length field in the selected ledger (default: bytes).")
     object_storage_offload_parser.add_argument("--migration-key-map", help="Historical sha256-to-remote_key JSONL map.")
+    object_storage_offload_parser.add_argument("--review-git-copy", metavar="ABSOLUTE_FILE",
+        help="Recheck Git protection of one exact migration file beneath an empty project Git marker. Requires --only.")
+    object_storage_offload_parser.add_argument("--related-git-worktree", action="append", metavar="ABSOLUTE_ROOT",
+        help="Additional repository worktree root identified by its owner. Repeat for independent repositories.")
+    object_storage_offload_parser.add_argument("--affirm-git-scope-complete", action="store_true",
+        help="Confirm with the owner that all Git repositories which could track this file are accounted for.")
+    object_storage_offload_parser.add_argument("--affirm-external-writers-quiescent", action="store_true",
+        help="Confirm other sessions and Git writers will stay stopped during verification and approved removal.")
     object_storage_offload_parser.add_argument("--registered-store-ref", help="Current registered account_ref paired with the historical --store-ref.")
     object_storage_offload_parser.add_argument("--verify-migration", action="store_true",
         help="Verify R2 contents, including copies held because Git tracking is unknown. "

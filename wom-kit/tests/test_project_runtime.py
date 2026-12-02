@@ -295,7 +295,7 @@ class ProjectRuntimeTests(unittest.TestCase):
             "wom-kit/project-runtime-supply-lock-v*.json text eol=lf",
             attributes.splitlines(),
         )
-        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.70.json").read_bytes()
+        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.71.json").read_bytes()
         policy = project_runtime.project_runtime_policy_document(
             (KIT_ROOT / "project-runtime-policy.json").read_bytes()
         )
@@ -303,21 +303,21 @@ class ProjectRuntimeTests(unittest.TestCase):
         assert policy is not None
         self.assertEqual(
             policy["supply_lock"],
-            "wom-kit/project-runtime-supply-lock-v0.4.70.json",
+            "wom-kit/project-runtime-supply-lock-v0.4.71.json",
         )
         self.assertEqual(
             policy["supply_lock_sha256"],
-            "sha256:009e8f5a9bfbedf41e1ca72406cd9601d8d1da0efc0a47c9a1b1e78f746facd5",
+            "sha256:9062e8df22d9e0d31947366a342fabb455982110373683f383009db85ff0268f",
         )
         supply = project_runtime.project_runtime_supply_lock(
             raw,
-            expected_target="v0.4.70",
+            expected_target="v0.4.71",
         )
         self.assertIsNotNone(supply)
         assert supply is not None
         self.assertEqual(
             supply.sha256,
-            "009e8f5a9bfbedf41e1ca72406cd9601d8d1da0efc0a47c9a1b1e78f746facd5",
+            "9062e8df22d9e0d31947366a342fabb455982110373683f383009db85ff0268f",
         )
         self.assertEqual(
             [(item.distribution, item.version, item.size_bytes, item.sha256) for item in supply.artifacts],
@@ -507,7 +507,7 @@ class ProjectRuntimeTests(unittest.TestCase):
 
     def test_official_repository_rename_preserves_exact_release_wheel(self) -> None:
         legacy = ("https://github.com/mow-coding/zettel-kasten/releases/download/"
-                  "v0.4.70b60/wom_kit-0.4.70b60-py3-none-any.whl")
+                  "v0.4.71b60/wom_kit-0.4.71b60-py3-none-any.whl")
         current = legacy.replace("/mow-coding/", "/example-owner/")
         registry = patch.object(project_runtime.release_origin, "_current_repository",
                                 return_value="example-owner/zettel-kasten")
@@ -528,9 +528,9 @@ class ProjectRuntimeTests(unittest.TestCase):
             with self.subTest(url=url):
                 direct = {"url": url, "archive_info": {"hashes": {"sha256": "a" * 64}}}
                 with patch.object(project_runtime.importlib.metadata, "distribution") as distribution:
-                    distribution.return_value.version = "0.4.70b60"
+                    distribution.return_value.version = "0.4.71b60"
                     distribution.return_value.read_text.return_value = json.dumps(direct)
-                    wheel, decision = project_runtime.bootstrap_wheel_for_target("v0.4.70b60")
+                    wheel, decision = project_runtime.bootstrap_wheel_for_target("v0.4.71b60")
                 self.assertTrue(decision["available"])
                 self.assertEqual(wheel.url, url)
 

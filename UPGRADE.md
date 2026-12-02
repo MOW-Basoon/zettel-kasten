@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.71 review Git protection for one verified migration copy
+
+Review the exact local path and related Git worktrees, verify the R2 contents, and approve only the reviewed physical copy.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0471-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.71/wom_kit-0.4.71-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.70 verify R2 content while keeping Git-protected migration copies
 
 Use the migration preview and remote verification to see both the R2 result and local cleanup eligibility. Git-protected copies stay in place.

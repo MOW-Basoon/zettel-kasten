@@ -9,8 +9,8 @@ authors:
     email: "mow.coding@gmail.com"
 repository-code: "https://github.com/mow-coding/zettel-kasten"
 license: "MIT"
-version: "0.4.70"
-date-released: "2026-12-02"
+version: "0.4.71"
+date-released: "2026-12-03"
 keywords:
   - "zettelkasten"
   - "local-first"
