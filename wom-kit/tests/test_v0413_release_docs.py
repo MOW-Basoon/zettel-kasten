@@ -29,7 +29,7 @@ BUDGET_CONTRACT_DOCUMENTS = (
 
 class V0413ReleaseDocsTests(unittest.TestCase):
     def test_v0413_is_preserved_as_source_history(self) -> None:
-        expected = "0.4.69"
+        expected = "0.4.70"
         package_init = (KIT / "src" / "wom_kit" / "__init__.py").read_text(
             encoding="utf-8"
         )
@@ -45,15 +45,15 @@ class V0413ReleaseDocsTests(unittest.TestCase):
             (ROOT / "CITATION.cff").read_text(encoding="utf-8"),
         )
         versioning = (ROOT / "VERSIONING.md").read_text(encoding="utf-8")
-        self.assertIn("Current public baseline:\n\n```text\nv0.4.69", versioning)
+        self.assertIn("Current public baseline:\n\n```text\nv0.4.70", versioning)
         self.assertIn("current `wom-kit` package metadata is:\n\n```text\n0.4.20", versioning)
 
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         readme_ko = (ROOT / "README.ko.md").read_text(encoding="utf-8")
         for document in (readme, readme_ko):
-            self.assertIn("releases/download/v0.4.69/wom_kit-0.4.69-py3-none-any.whl", document)
-        self.assertIn("Previous public baseline: v0.4.68.", readme)
-        self.assertIn("이전 공개 기준: v0.4.68.", readme_ko)
+            self.assertIn("releases/download/v0.4.70/wom_kit-0.4.70-py3-none-any.whl", document)
+        self.assertIn("Previous public baseline: v0.4.69.", readme)
+        self.assertIn("이전 공개 기준: v0.4.69.", readme_ko)
         self.assertTrue(RELEASE.is_file())
         self.assertFalse(
             (KIT / "src" / "wom_kit" / "_resources" / "release-notes" / "v0.4.13.md").exists()
@@ -74,11 +74,11 @@ class V0413ReleaseDocsTests(unittest.TestCase):
         policy = json.loads((KIT / "project-runtime-policy.json").read_text(encoding="utf-8"))
         self.assertEqual(
             policy["supply_lock"],
-            "wom-kit/project-runtime-supply-lock-v0.4.69.json",
+            "wom-kit/project-runtime-supply-lock-v0.4.70.json",
         )
         self.assertEqual(
             policy["supply_lock_sha256"],
-            "sha256:de4170846e415b4bf37292d9e2bb4fc9f60429249777657aba15f6a9043eb42d",
+            "sha256:009e8f5a9bfbedf41e1ca72406cd9601d8d1da0efc0a47c9a1b1e78f746facd5",
         )
         source = (KIT / "src" / "wom_kit" / "project_runtime.py").read_text(
             encoding="utf-8"

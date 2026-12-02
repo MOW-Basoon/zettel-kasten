@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.70 Git 추적 여부를 알 수 없는 이관 사본의 R2 내용 확인
+
+상위 폴더에 불완전한 Git 표식이 있어도 R2 내용을 확인할 수 있습니다. 정리 가능 개수와 용량을 확인한 뒤 승인하세요. Git 추적 중이거나 추적 여부를 알 수 없는 사본은 PC에 남습니다.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0470-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.70/wom_kit-0.4.70-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.69 이관 폴더에서 검증된 PC 사본 정리
 
 장부에서 파일 하나를 골라 이관 폴더를 미리 확인하세요. R2에서 내용이 일치한 파일과 보류된 파일의 수·용량을 확인한 뒤 PC 사본을 정리할 수 있습니다. 기존 zet의 오브제 ID로 열기와 단건 복원이 가능합니다.

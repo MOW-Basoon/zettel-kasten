@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import unicodedata
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -35,25 +37,72 @@ def _normalized(text):
 def _protected_directory(path, source, cache):
     """Keep nested projects and administration folders out of an export."""
     if path == source:
-        return False
+        return None
     if path not in cache:
-        marked = (path.name.casefold() == ".git" or os.path.lexists(path / ".git")
-                  or os.path.lexists(path / "archive.yml"))
-        cache[path] = marked or _protected_directory(path.parent, source, cache)
+        parent = _protected_directory(path.parent, source, cache)
+        if parent == "archive" or os.path.lexists(path / "archive.yml"):
+            cache[path] = "archive"
+        elif parent == "git" or path.name.casefold() == ".git" or os.path.lexists(path / ".git"):
+            cache[path] = "git"
+        else:
+            cache[path] = None
     return cache[path]
 
 
-def _tracked_files(source):
-    if not any(os.path.lexists(directory / ".git") for directory in (source, *source.parents)):
-        return set()
+def _tracked_files(source, *, path=None):
+    """Keep tracked files from every enclosing worktree, even across nested markers."""
+    tracked = set()
     try:
-        result = subprocess.run(["git", "--no-optional-locks", "-C", str(source), "ls-files", "-z", "--", "."],
-                                capture_output=True, timeout=30, creationflags=noninteractive_creationflags())
+        for directory in (source, *source.parents):
+            try:
+                marker = os.lstat(directory / ".git")
+            except FileNotFoundError:
+                continue
+            if (not (stat.S_ISDIR(marker.st_mode) or stat.S_ISREG(marker.st_mode)) or
+                    getattr(marker, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise MigrationOffloadError("migration_git_inventory_unavailable")
+            tracked.update(_worktree_tracked_files(directory, path or source))
     except (OSError, subprocess.TimeoutExpired):
         raise MigrationOffloadError("migration_git_inventory_unavailable") from None
+    return tracked
+
+
+def _worktree_tracked_files(directory, target):
+    unavailable = "migration_git_inventory_unavailable"
+    env = services.wom_kit_project_update_git_environment()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "--literal-pathspecs", "--no-optional-locks", "-c", "core.fsmonitor=false",
+             "-C", str(directory), *args], env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=30, creationflags=noninteractive_creationflags(),
+        )
+
+    layout = git("rev-parse", "--show-toplevel", "--path-format=absolute", "--git-path", "index")
+    lines = layout.stdout.splitlines()
+    if layout.returncode or len(lines) != 2 or not directory.samefile(Path(os.fsdecode(lines[0]))):
+        raise MigrationOffloadError(unavailable)
+    index = Path(os.fsdecode(lines[1]))
+    if not index.is_absolute() or os.path.lexists(str(index) + ".lock"):
+        raise MigrationOffloadError(unavailable)
+    head = git("rev-parse", "--verify", "--quiet", "HEAD")
+    if head.returncode not in (0, 1):
+        raise MigrationOffloadError(unavailable)
+    try:
+        index_info = os.lstat(index)
+    except FileNotFoundError:
+        if head.returncode == 0:
+            raise MigrationOffloadError(unavailable) from None
+    else:
+        if (not stat.S_ISREG(index_info.st_mode) or
+                getattr(index_info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise MigrationOffloadError(unavailable)
+    # Stage-only entries and files staged for removal both remain protected.
+    tree = ["--with-tree=HEAD"] if head.returncode == 0 else []
+    result = git("ls-files", "-z", *tree, "--", target.relative_to(directory).as_posix())
     if result.returncode:
-        raise MigrationOffloadError("migration_git_inventory_unavailable")
-    return {source / os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
+        raise MigrationOffloadError(unavailable)
+    return {directory / os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
 def _protected_source(root, source):
@@ -87,7 +136,10 @@ def protect_local_references(root, inventory):
     from .activity_cleanup_streams import inventory as stream_inventory
     candidates = inventory["matches"]
     source = Path(inventory["folder"])
-    tracked = _tracked_files(source)
+    try:
+        tracked = _tracked_files(source)
+    except MigrationOffloadError:
+        tracked = None
     protected_source = _protected_source(root, source)
     names_by_token = {}
     for item in candidates:
@@ -131,7 +183,8 @@ def protect_local_references(root, inventory):
     directories = {}
     for item in candidates:
         path = Path(item["path"])
-        if protected_source or path in tracked or _protected_directory(path.parent, source, directories):
+        nested = _protected_directory(path.parent, source, directories)
+        if protected_source or nested == "archive":
             reason = "protected_project_directory"
         elif _normalized(path.name) in referenced or any(path.is_relative_to(parent) for parent in mounted):
             reason = "local_path_dependency"
@@ -146,9 +199,15 @@ def protect_local_references(root, inventory):
                 reason = "local_alternate_streams" if streams else None
         if reason:
             held.append({**item, "reason": reason})
+        elif tracked is None or path in tracked or nested == "git":
+            git_reason = "migration_git_inventory_unavailable" if tracked is None else "protected_project_directory"
+            held.append({**item, "reason": git_reason, "remote_check_only": True})
         else:
             allowed.append(item)
-    return {**inventory, "matches": allowed, "held": held}
+    result = {**inventory, "matches": allowed, "held": held}
+    if tracked is None:
+        result["git_protection"] = {"state": "unavailable", "reason_code": "migration_git_inventory_unavailable"}
+    return result
 
 
 def _record_status(rows, size, old_ref, provider, mapped_key, store_ref):
@@ -276,8 +335,8 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
 
 
 def local_preview(inventory):
-    matches = inventory["matches"]
     held = inventory["held"]
+    matches = [*inventory["matches"], *(item for item in held if item.get("remote_check_only"))]
     return {"schema": "wom-kit/migration-offload-local-preview/v1", "ok": True,
             "state": "local_inventory_matched", "dry_run": True,
             "migration_folder": {"awaiting_remote_check_count": len(matches),
@@ -290,8 +349,23 @@ def local_preview(inventory):
             "unmatched_folder_entries": inventory["outside_selection_count"],
             "unmatched_folder_bytes": inventory["outside_selection_bytes"],
             "skipped_ledger_rows": inventory["skipped_ledger_rows"],
-            "next_safe_actions": ["Preview --verify-migration with the current bucket, endpoint and credential references."],
+            **_git_diagnostic(inventory),
+            "next_safe_actions": ["Preview --verify-migration with the current bucket, endpoint and credential references.",
+                                  *_git_actions(inventory)],
             "remote_bytes_verified": False, "deletion_performed": False}
+
+
+def _git_diagnostic(inventory):
+    return {"git_protection": inventory["git_protection"]} if "git_protection" in inventory else {}
+
+
+def _git_actions(inventory):
+    if "git_protection" not in inventory:
+        return []
+    return ["Keep the source files and Git metadata in place. Remote verification can proceed.",
+            "To diagnose the deletion hold, use git -C <migration-folder> rev-parse --show-toplevel "
+            "and git --no-optional-locks -C <migration-folder> ls-files -- .; have the repository "
+            "owner confirm the enclosing worktrees and their indexes before reviewing cleanup again."]
 
 
 def _check_binding(root, provider, store_ref, remote_binding, transport):
@@ -310,29 +384,42 @@ def _check_binding(root, provider, store_ref, remote_binding, transport):
 
 
 def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, transport,
-                     execution_sha256, key_provider=None, heartbeat=lambda: None, progress=None):
+                     execution_sha256, key_provider=None, heartbeat=lambda: None, progress=None,
+                     persist_proofs=True):
     """Use a streamed whole GET or a signed proof with a matching validator."""
     _check_binding(root, provider, store_ref, remote_binding, transport)
     verifier = PreservationVerifier(transport, store_ref=store_ref, execution_sha256=execution_sha256,
-                                   proof_store=ProofStore(root, key_provider=key_provider))
-    verified, held = [], list(inventory["held"])
-    for index, item in enumerate(inventory["matches"], 1):
+                                   proof_store=ProofStore(root, key_provider=key_provider) if persist_proofs else None)
+    verified = []
+    held = [item for item in inventory["held"] if not item.get("remote_check_only")]
+    candidates = [*inventory["matches"], *(item for item in inventory["held"] if item.get("remote_check_only"))]
+    outcomes = Counter()
+    verified_bytes = 0
+    for index, item in enumerate(candidates, 1):
         heartbeat()
         if progress and (index == 1 or index % 100 == 0):
-            progress("migration-verification", "checking remote files", index, len(inventory["matches"]))
+            progress("migration-verification", "checking remote files", index, len(candidates))
         try:
             cleanup.assert_remote_available(root, store_ref=store_ref, remote_key=item["remote_key"],
                                             object_id=item["object_id"], key_provider=key_provider)
         except cleanup.ObjectStorageCleanupError as error:
-            held.append({**item, "reason": error.code})
-            continue
-        evidence = verifier.verify(key=item["remote_key"], object_id=item["object_id"], size=item["size"],
-                                   heartbeat=heartbeat)
-        if evidence["state"] == "verified_match":
+            state = reason = error.code
+        else:
+            evidence = verifier.verify(key=item["remote_key"], object_id=item["object_id"], size=item["size"],
+                                       heartbeat=heartbeat)
+            state = evidence["state"]
+            reason = "remote_" + state
+        outcomes[state] += 1
+        if state == "verified_match":
+            verified_bytes += item["size"]
+        if item.get("remote_check_only"):
+            held.append({**item, "remote_state": state})
+        elif state == "verified_match":
             verified.append(item)
         else:
-            held.append({**item, "reason": "remote_" + evidence["state"]})
-    return {**inventory, "matches": verified, "held": held}
+            held.append({**item, "reason": reason})
+    return {**inventory, "matches": verified, "held": held, "remote_outcomes": dict(outcomes),
+            "remote_verified_count": outcomes["verified_match"], "remote_verified_bytes": verified_bytes}
 
 
 def review_remote(root, args, inventory, transport_factory, progress=None):
@@ -352,7 +439,8 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
              "selection": args.only or "all_sessions"}
     review_digest = activity.digest({"scope": scope, "inventory": inventory})
     preview = {**local_preview(inventory), "plan_sha256": review_digest, "next_safe_actions": [
-        "Run the same verification with --approve, --reviewed-by and --expected-manifest-sha256 set to this plan."]}
+        "Run the same verification with --approve, --reviewed-by and --expected-manifest-sha256 set to this plan.",
+        *_git_actions(inventory)]}
     if args.dry_run:
         return preview
     reviewer = services.safe_project_intake_actor_id(args.reviewed_by)
@@ -365,29 +453,50 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
         cleanup._authorize(root, operation=operation.value, reviewed_by=reviewer, exact_human_approval_claim=claim,
                            expected_plan_sha256=review_digest, expected_exact_approval_plan_sha256=binding.plan_sha256,
                            expected_exact_approval_target_binding_sha256=binding.target_binding_sha256)
-        _require_private_path(root, "profiles/local/migration-offload/selection.json")
+        persist = True
+        try:
+            private_selection = "profiles/local/migration-offload/selection.json"
+            if inventory.get("git_protection"):
+                # Git's normal discovery can stop at a nested valid archive
+                # and overlook the same damaged outer marker as the source.
+                if _tracked_files(root, path=root / "profiles" / "local"):
+                    raise MigrationOffloadError("migration_private_selection_not_ignored")
+            _require_private_path(root, private_selection)
+        except MigrationOffloadError:
+            if not inventory.get("git_protection") or inventory["matches"]:
+                raise
+            # The archive may share the incomplete enclosing worktree. Keep the
+            # verification in memory when its private files cannot be protected.
+            persist = False
         checked = verify_inventory(root, inventory, provider=args.provider_kind, store_ref=args.registered_store_ref,
                                    remote_binding=remote, transport=transport_factory(), execution_sha256=review_digest,
-                                   heartbeat=checkpoint, progress=progress)
+                                   heartbeat=checkpoint, progress=progress, persist_proofs=persist)
         selected = checked["matches"]
-        needed = _pending_locations(root, {item["object_id"]: item["remote_key"] for item in selected}, scope)
-        document = {"schema": "wom-kit/migration-offload-verified/v1", "scope": scope,
-                    "review_sha256": review_digest, "inventory": checked, "adoption_required": needed}
-        if len(activity.encoded(document)) + 128 > cleanup.MAX_DOCUMENT:
-            raise MigrationOffloadError("migration_selection_too_large")
-        selection_digest = activity.digest(document)
-        directory = _selection_directory(selection_digest)
-        _write_verified_key_map(root, needed, directory)
-        cleanup._save_signed(root, directory + "/selection.json", document)
+        selection_digest = None
+        schema = "wom-kit/migration-offload-verified/v1"
+        if persist:
+            needed = _pending_locations(root, {item["object_id"]: item["remote_key"] for item in selected}, scope)
+            document = {"schema": schema, "scope": scope, "review_sha256": review_digest,
+                        "inventory": checked, "adoption_required": needed}
+            if len(activity.encoded(document)) + 128 > cleanup.MAX_DOCUMENT:
+                raise MigrationOffloadError("migration_selection_too_large")
+            selection_digest = activity.digest(document)
+            directory = _selection_directory(selection_digest)
+            _write_verified_key_map(root, needed, directory)
+            cleanup._save_signed(root, directory + "/selection.json", document)
         held = checked["held"]
-        return {"schema": document["schema"], "ok": True, "state": "remote_review_complete",
+        next_actions = (["Preview --apply-migration with the selection SHA-256, the registered --store-ref and the same connection."]
+                        if selected else ["No local copies are eligible for cleanup. Keep the held copies in place."])
+        return {"schema": schema, "ok": True, "state": "remote_review_complete",
                 "selection_sha256": selection_digest, "deletion_performed": False,
                 "migration_folder": {"verified_count": len(selected), "verified_bytes": sum(i["size"] for i in selected),
+                    "remote_outcomes": checked["remote_outcomes"],
+                    "remote_verified_count": checked["remote_verified_count"], "remote_verified_bytes": checked["remote_verified_bytes"],
                     "held_count": len(held), "held_bytes": sum(i["size"] for i in held),
                     "held_reasons": dict(Counter(i["reason"] for i in held)),
                     "missing_local_object_count": checked["missing_local_objects"]},
                 "managed_folder": preview["managed_folder"],
-                "next_safe_actions": ["Preview --apply-migration with the selection SHA-256, the registered --store-ref and the same connection."]}
+                **_git_diagnostic(inventory), "next_safe_actions": [*next_actions, *_git_actions(inventory)]}
 
     return _execute_exact_human_approved_write(root, binding.context(archive_id=archive_id, reviewer_claim=reviewer), review)
 
@@ -467,6 +576,7 @@ def cleanup_selection(root, args, factory):
         "ok": True, "dry_run": True, "selection_sha256": digest, "planned_object_count": len(targets),
         "planned_local_bytes_freed": sum(i["size"] for i in targets),
         "managed_folder_selected_bytes": 0, "held_count": len(inventory["held"]),
+        "held_reasons": dict(Counter(item["reason"] for item in inventory["held"])),
         "next_safe_actions": ["Check the selected count and bytes, then use --approve with this selection SHA-256 and your reviewer label."]
                              if targets else ["Review the held reasons before repeating remote verification."]}
     if args.dry_run or not targets:
@@ -493,10 +603,20 @@ def cleanup_selection(root, args, factory):
                                              reviewer_claim=reviewer), apply)
 
 
+def _revalidate_git_for_deletion(source, path):
+    from .legacy_cleanup_bound_delete import LegacyCleanupBoundDeleteError
+    try:
+        tracked = _tracked_files(path.parent, path=path)
+    except MigrationOffloadError as error:
+        raise LegacyCleanupBoundDeleteError(error.code) from None
+    if path in tracked or _protected_directory(path.parent, source, {}):
+        raise LegacyCleanupBoundDeleteError("protected_project_directory")
+
+
 def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
     from .operation_target_leases import TargetLeases
     from .exact_operation_manifest import exact_operation_writer_lock
-    from .legacy_cleanup_bound_delete import _delete_exact_approved_file
+    from .legacy_cleanup_bound_delete import LegacyCleanupBoundDeleteError, _delete_exact_approved_file
     source = Path(scope["folder"])
     transport = factory()
     targets = inventory["matches"]
@@ -548,6 +668,7 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
             _check_binding(root, scope["provider"], scope["store"], scope["remote"], transport)
             for item in checked["matches"]:
                 checkpoint()
+                path = Path(item["path"])
                 try:
                     cleanup.assert_remote_available(root, store_ref=scope["store"], remote_key=item["remote_key"],
                                                     object_id=item["object_id"])
@@ -566,11 +687,17 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
                 receipt = {"selection": digest, "item": activity.digest(item)}
                 cleanup._save_signed(root, prefix + "-intent.json", receipt)
                 try:
-                    _delete_exact_approved_file(source, Path(item["path"]), item["state"], expected_streams=[])
+                    _delete_exact_approved_file(source, path, item["state"], expected_streams=[],
+                                               revalidate_deletion=partial(_revalidate_git_for_deletion, source, path))
                 except Exception as error:
                     if not os.path.lexists(item["path"]):
                         raise MigrationOffloadError("migration_local_outcome_requires_review") from error
-                    retained["local_copy_changed_or_in_use"] += 1
+                    if isinstance(error, LegacyCleanupBoundDeleteError) and error.code in {
+                        "migration_git_inventory_unavailable", "protected_project_directory"
+                    }:
+                        retained[error.code] += 1
+                    else:
+                        retained["local_copy_changed_or_in_use"] += 1
                     continue
                 cleanup._save_signed(root, prefix + "-done.json", receipt)
                 deleted += 1

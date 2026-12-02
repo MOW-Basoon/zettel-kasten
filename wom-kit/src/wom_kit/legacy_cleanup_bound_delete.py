@@ -27,7 +27,7 @@ import stat
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .archive_services import _activity_group_bound_directory_chain
 
@@ -635,6 +635,7 @@ def _delete_windows_file(
     *,
     allow_readonly: bool = False,
     expected_streams=None,
+    revalidate_deletion: Callable[[], None] | None = None,
 ) -> None:
     with _activity_group_bound_directory_chain(
         workspace_root,
@@ -661,6 +662,8 @@ def _delete_windows_file(
             _windows_digest_handle(handle, approved, expected_link_count=approved.link_count)
             readonly_disposition = bool(allow_readonly and
                 _windows_api().query(handle).attributes & _windows_api().FILE_ATTRIBUTE_READONLY)
+            if revalidate_deletion is not None:
+                revalidate_deletion()
             if readonly_disposition:
                 _windows_api().set_readonly_disposition(handle, True)
             else:
@@ -672,6 +675,8 @@ def _delete_windows_file(
                 _reject_windows_alternate_streams(handle, directory=False)
             else:
                 stream_verifier(after_delete=True)
+            if revalidate_deletion is not None:
+                revalidate_deletion()
             committed = True
         except BaseException as exc:
             failure = exc
@@ -841,6 +846,7 @@ def _delete_exact_approved_file(
     *,
     allow_readonly: bool = False,
     expected_streams=None,
+    revalidate_deletion: Callable[[], None] | None = None,
 ) -> None:
     """Delete one exact approved regular file or raise content-free failure."""
 
@@ -849,7 +855,7 @@ def _delete_exact_approved_file(
     try:
         if os.name == "nt":
             _delete_windows_file(root, candidate, approved, allow_readonly=allow_readonly,
-                                 expected_streams=expected_streams)
+                                 expected_streams=expected_streams, revalidate_deletion=revalidate_deletion)
         else:
             _delete_posix_file(root, candidate, approved)
     except LegacyCleanupBoundDeleteError:

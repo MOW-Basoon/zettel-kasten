@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Current v0.4.69 candidate: verified local cleanup of historical migration copies (letter 188): matched migration ledgers and keys, streamed remote verification, and exact removal of approved PC copies. [Release scope](releases/v0.4.69.md). Other ongoing requests are not included in this claim.
-Version: v0.4.69 implementation and release scope
+Current v0.4.70 candidate: verify R2 content while keeping Git-protected migration copies (letter 189): independent remote content checks and local cleanup eligibility when Git tracking is unknown. [Release scope](releases/v0.4.70.md). Other ongoing requests are not included in this claim.
+Version: v0.4.70 implementation and release scope
 
-Status: v0.4.69 candidate: verified local cleanup of historical migration copies (letter 188); [release scope](releases/v0.4.69.md).
+Status: v0.4.70 candidate: verify R2 content while keeping Git-protected migration copies (letter 189); [release scope](releases/v0.4.70.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04

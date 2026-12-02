@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.70 - 2026-12-02
+
+- Verify remote migration contents even when Git tracking cannot be determined. Keep protected copies in place. See the [release scope](wom-kit/docs/releases/v0.4.70.md).
+
 ## v0.4.69 - 2026-12-02
 
 - Verify historical R2 migration copies, review physical storage totals, and remove only approved local copies. See the [release scope](wom-kit/docs/releases/v0.4.69.md).

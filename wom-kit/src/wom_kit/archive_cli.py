@@ -19363,11 +19363,17 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         return
     if result.get("state") == "remote_review_complete":
         folder = result["migration_folder"]
-        print(f"Verified migration copies: {folder['verified_count']} files, {folder['verified_bytes']} bytes.")
-        print(f"Held: {folder['held_count']} files, {folder['held_bytes']} bytes.")
+        print(f"Matching R2 content: {folder['remote_verified_count']} files, "
+              f"{folder['remote_verified_bytes']} bytes.")
+        for outcome, count in sorted(folder["remote_outcomes"].items()):
+            print(f"R2 {outcome}: {count}")
+        print(f"Eligible for approved local cleanup: {folder['verified_count']} files, "
+              f"{folder['verified_bytes']} bytes.")
+        print(f"Local copies held: {folder['held_count']} files, {folder['held_bytes']} bytes.")
         for reason, count in sorted(folder["held_reasons"].items()):
             print(f"{reason}: {count}")
-        print(f"Verified selection SHA-256: {result['selection_sha256']}")
+        if result["selection_sha256"]:
+            print(f"Verified selection SHA-256: {result['selection_sha256']}")
         print(f"Separate managed copies: {result['managed_folder']['separate_copy_count']} files, "
               f"{result['managed_folder']['separate_copy_bytes']} bytes. Selected from managed storage: 0.")
         for action in result["next_safe_actions"]:
@@ -42940,7 +42946,8 @@ def build_parser() -> argparse.ArgumentParser:
     object_storage_offload_parser.add_argument("--migration-key-map", help="Historical sha256-to-remote_key JSONL map.")
     object_storage_offload_parser.add_argument("--registered-store-ref", help="Current registered account_ref paired with the historical --store-ref.")
     object_storage_offload_parser.add_argument("--verify-migration", action="store_true",
-        help="Review full R2 bytes and save a private selection. Requires the current connection and credential references; never deletes.")
+        help="Verify R2 contents, including copies held because Git tracking is unknown. "
+             "Save a cleanup selection only where private storage is safe. Requires current connection and credential references.")
     object_storage_offload_parser.add_argument("--apply-migration", metavar="SELECTION_SHA256",
         help="Inspect or apply a signed, fully verified migration selection with the registered --store-ref. "
              "Use --approve with the same --expected-manifest-sha256 and reviewer to remove only the selected copies.")
