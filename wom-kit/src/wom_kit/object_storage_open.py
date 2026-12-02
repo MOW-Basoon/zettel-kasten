@@ -9,13 +9,19 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import os
 import re
+import secrets
+import stat
 import webbrowser
 
 from . import archive_services as services
 from . import object_storage_cleanup as cleanup
+from . import migration_review_control as user_control
 from .exact_operation_manifest import exact_operation_writer_lock
+from .operation_cancellation import OperationCancelled
 from .operation_target_leases import TargetLeases
+from .operator_feedback_body import _BodyContractError, _require_effective_gitignore
 
 PLAN_SCHEMA = "wom-kit/object-storage-open-plan/v1"
 RESULT_SCHEMA = "wom-kit/object-storage-open-result/v1"
@@ -123,6 +129,51 @@ def presign_get(transport, *, key, ttl_seconds, now=None, inline_media_type=None
         raise ObjectStorageOpenError("object_storage_open_signing_failed") from None
 
 
+def _receipt_relative(digest):
+    return "profiles/local/remote-open/" + digest[7:] + ".json"
+
+
+def _receipt_location(root, documents):
+    try:
+        for document in documents:
+            _require_effective_gitignore(root, _receipt_relative(cleanup._digest(document)))
+        return None
+    except _BodyContractError as error:
+        if error.code != "feedback_body_request_not_ignored" or os.name != "nt":
+            raise
+    # In a project with an empty Git marker we cannot establish a private
+    # archive destination. Keep its audit outside that entire project.
+    for parent in (root, *root.parents):
+        marker = parent / ".git"
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 1024:
+            with os.scandir(marker) as entries:
+                if next(entries, None) is None:
+                    return parent
+        break
+    raise ObjectStorageOpenError("object_storage_open_receipt_unavailable")
+
+
+def _save_receipt(root, project, digest, name, document, key_provider):
+    if name == "open-result":
+        if project is not None:
+            pending = user_control.read(root, digest, "open-intent", key_provider=key_provider)
+        else:
+            pending = cleanup._load_signed(root, _receipt_relative(digest), key_provider)
+        if cleanup._digest(pending) != digest:
+            raise ObjectStorageOpenError("object_storage_open_receipt_unavailable")
+    if project is not None:
+        user_control.save(root, digest, name, document, outside=project, key_provider=key_provider)
+    else:
+        relative = _receipt_relative(cleanup._digest(document))
+        cleanup._save_signed(root, relative, document, key_provider)
+        if cleanup._load_signed(root, relative, key_provider) != document:
+            raise ObjectStorageOpenError("object_storage_open_receipt_unavailable")
+
+
 def execute_open_approved(archive_root, *, object_id, store_ref, remote_binding, expected_plan_sha256, reviewed_by,
                           exact_human_approval_claim, expected_exact_approval_plan_sha256,
                           expected_exact_approval_target_binding_sha256, transport_factory,
@@ -161,19 +212,37 @@ def execute_open_approved(archive_root, *, object_id, store_ref, remote_binding,
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.netloc != transport.preservation_binding()["endpoint_host"]:
             raise ObjectStorageOpenError("object_storage_open_signing_failed")
+        expires = (signing_time + timedelta(seconds=ttl_seconds)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        base = {"plan_sha256": expected_plan_sha256, "object_id": object_id, "expires_at": expires,
+                "ttl_seconds": ttl_seconds, "signed_url_retained": False, "remote_bytes_verified": True}
+        intent = {**base, "schema": "wom-kit/object-storage-open-intent/v1", "attempt_id": secrets.token_hex(16)}
+        digest = cleanup._digest(intent)
+        receipts = {opened: {**base, "schema": "wom-kit/object-storage-open-receipt/v1",
+                             "intent_sha256": digest, "opened": opened} for opened in (True, False)}
+        public = {"schema": RESULT_SCHEMA, "expires_at": expires, "ttl_seconds": ttl_seconds,
+                  "remote_bytes_verified": True, "signed_url_returned": False, "private_values_echoed": False}
+        try:
+            with exact_operation_writer_lock(root):
+                project = _receipt_location(root, (intent, *receipts.values()))
+                _save_receipt(root, project, digest, "open-intent", intent, key_provider)
+        except OperationCancelled:
+            raise
+        except (OSError, ValueError, RuntimeError, services.ArchiveServiceError):
+            return {**public, "ok": False, "state": "receipt_unavailable", "receipt_recorded": False,
+                    "browser_dispatched": False}
         try:
             delivered = bool((deliver or webbrowser.open)(url))
         except Exception:
             delivered = False
         finally:
             del url
-        expires = (signing_time + timedelta(seconds=ttl_seconds)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        receipt = {"schema": "wom-kit/object-storage-open-receipt/v1", "plan_sha256": expected_plan_sha256,
-                   "object_id": object_id, "opened": delivered, "expires_at": expires, "ttl_seconds": ttl_seconds,
-                   "signed_url_retained": False, "remote_bytes_verified": True}
-        relative = "profiles/local/remote-open/" + cleanup._digest(receipt)[7:] + ".json"
-        with exact_operation_writer_lock(root):
-            cleanup._save_signed(root, relative, receipt, key_provider)
-        return {"schema": RESULT_SCHEMA, "ok": delivered, "state": "browser_opened" if delivered else "browser_delivery_failed",
-                "expires_at": expires, "ttl_seconds": ttl_seconds, "remote_bytes_verified": True,
-                "signed_url_returned": False, "private_values_echoed": False}
+        state = "browser_opened" if delivered else "browser_delivery_failed"
+        try:
+            with exact_operation_writer_lock(root):
+                _save_receipt(root, project, digest, "open-result", receipts[delivered], key_provider)
+        except OperationCancelled:
+            raise
+        except (OSError, ValueError, RuntimeError, services.ArchiveServiceError):
+            return {**public, "ok": False, "state": state + "_receipt_unconfirmed", "receipt_recorded": False,
+                    "browser_dispatched": True}
+        return {**public, "ok": delivered, "state": state, "receipt_recorded": True, "browser_dispatched": True}

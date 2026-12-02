@@ -976,7 +976,7 @@ class MigrationOffloadTests(unittest.TestCase):
     def test_same_zet_keeps_assets_edit_edge_open_and_single_restore(self):
         import test_s2_verification_revisions_links as revisions
         import test_v0428_object_storage_restore as restore
-        from wom_kit import object_storage_open as opening
+        from wom_kit import migration_review_control, object_storage_open as opening
 
         example = Path(__file__).resolve().parents[1] / "examples/fake-life-archive"
         shutil.copytree(example / "zettels", self.root / "zettels")
@@ -1039,13 +1039,30 @@ class MigrationOffloadTests(unittest.TestCase):
             self.assertEqual({asset["object_id"] for asset in metadata["assets"]}, set(ids))
             self.assertEqual(len(metadata["edges"]), 1)
             linked = {asset["role"]: asset["object_id"] for asset in metadata["assets"]}
-            with patch.object(opening.webbrowser, "open", return_value=True) as browser:
-                code, result = ui.run_cli("object-storage-open", str(self.root), "--object-id", linked["primary_source"],
+            marker = self.root.parent / ".git"
+            marker.mkdir()
+            opened_oid = linked["evidence"]
+            controls = tempfile.TemporaryDirectory()
+            self.addCleanup(controls.cleanup)
+            private_state = Path(controls.name).resolve()
+            with (patch.object(migration_review_control, "_local_state_root", return_value=private_state),
+                  patch.object(opening.webbrowser, "open", return_value=True) as browser):
+                code, result = ui.run_cli("object-storage-open", str(self.root), "--object-id", opened_oid,
                     "--store-ref", self.store_ref, *connect, "--approve", "--reviewed-by", revisions.REVIEWER)
+                browser.assert_called_once()
                 self.assertEqual(code, 0, result)
                 self.assertTrue(result["remote_bytes_verified"])
-                browser.assert_called_once()
-            restore_args = ["object-storage-restore", str(self.root), "--only", linked["evidence"],
+                self.assertEqual(result["state"], "browser_opened")
+                self.assertTrue(result["receipt_recorded"])
+                self.assertFalse(result["signed_url_returned"])
+            self.assertFalse((self.root / "profiles/local/remote-open").exists())
+            receipts = [path for path in private_state.rglob("*") if path.is_file()]
+            self.assertCountEqual([path.name for path in receipts], ["open-intent.bin", "open-result.bin"])
+            for receipt in receipts:
+                raw = receipt.read_bytes()
+                self.assertNotIn(b"X-Amz-", raw)
+                self.assertNotIn(opened_oid.encode("ascii"), raw)
+            restore_args = ["object-storage-restore", str(self.root), "--only", opened_oid,
                             "--store-ref", self.store_ref, *connect]
             managed = self.root / "objects/sha256"
             before_restore = {path: path.read_bytes() for path in managed.rglob("*") if path.is_file()}
@@ -1058,3 +1075,4 @@ class MigrationOffloadTests(unittest.TestCase):
             wanted = managed / ids[1][7:9] / ids[1][7:]
             self.assertEqual(after_restore, {**before_restore, wanted: objs["originals/declared"]})
             self.assertEqual((store.get_calls, store.put_calls, store.delete_calls), (1, 0, 0))
+            self.assertEqual(list(marker.iterdir()), [])

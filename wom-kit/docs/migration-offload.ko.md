@@ -98,3 +98,5 @@ $one = & $wom object-storage-restore $archive --only $oid --store-ref $current @
 ```
 
 열기는 한시적인 비공개 읽기 링크를 브라우저로 직접 전달한다. 복원은 지정한 한 오브제의 내용을 확인하고 WOM 관리 폴더에 저장한다.
+
+빈 Git 표식 때문에 열기 영수증을 아카이브 안에 안전하게 기록할 수 없으면 Windows 사용자 전용 영역에 암호화해 보관한다. 브라우저에 파일이 열린 뒤 WOM도 `browser_opened`를 반환하는지 확인한다. 복원까지 시험하면 WOM 관리 폴더에 파일 한 개가 다시 생겨 그만큼 PC 공간을 사용한다.

@@ -1,4 +1,4 @@
-"""Per-user, archive-authenticated controls for independent single-copy review."""
+"""Per-user, archive-authenticated single-copy controls and remote-open receipts."""
 from __future__ import annotations
 
 import ctypes
@@ -55,17 +55,18 @@ def _crypt(raw, *, decrypt):
 
 
 def _location(root, digest, name):
+    namespace = "remote-open-receipts" if name in {"open-intent", "open-result"} else "single-copy-reviews"
     if (not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or
-            name not in {"selection", "intent", "done"}):
+            name not in {"selection", "intent", "done", "open-intent", "open-result"}):
         raise ValueError(_ERROR)
     base = activity._safe_path(_local_state_root()).resolve(strict=True)
     archive_identity = hashlib.sha256(os.fsencode(os.path.normcase(str(root.resolve(strict=True))))).hexdigest()
-    components = ("WOM", "single-copy-reviews", archive_identity, digest[7:])
+    components = ("WOM", namespace, archive_identity, digest[7:])
     folder = base.joinpath(*components)
     return base, folder / (name + ".bin")
 
 
-def read(root, digest, name, *, optional=False):
+def read(root, digest, name, *, optional=False, key_provider=None):
     if optional and os.name != "nt":
         return None
     base, path = _location(root, digest, name)
@@ -81,28 +82,30 @@ def read(root, digest, name, *, optional=False):
         envelope = json.loads(_crypt(raw, decrypt=True))
         document = envelope["document"]
         if (not isinstance(document, dict) or envelope["name"] != name or envelope["selection"] != digest or
-                not hmac.compare_digest(envelope["mac"], cleanup._mac(root, [digest, name, document]))):
+                not hmac.compare_digest(envelope["mac"], cleanup._mac(root, [digest, name, document], key_provider))):
             raise ValueError(_ERROR)
     except (KeyError, TypeError, OSError, RuntimeError, ValueError):
         raise ValueError(_ERROR) from None
     return document
 
 
-def save(root, digest, name, document):
+def save(root, digest, name, document, *, outside=None, key_provider=None):
     base, path = _location(root, digest, name)
     if name == "selection":
-        project = Path(document["inventory"]["single_copy_evidence"]["project"])
-        if path.is_relative_to(project):
-            raise ValueError(_ERROR)
+        outside = Path(document["inventory"]["single_copy_evidence"]["project"])
+    if name in {"open-intent", "open-result"} and outside is None:
+        raise ValueError(_ERROR)
+    if outside is not None and path.is_relative_to(outside):
+        raise ValueError(_ERROR)
     with services._activity_group_bound_directory_chain(base, path.parent, create=True):
-        _save_bound(root, digest, name, document, path)
+        _save_bound(root, digest, name, document, path, key_provider)
 
 
-def _save_bound(root, digest, name, document, path):
-    existing = read(root, digest, name, optional=True)
+def _save_bound(root, digest, name, document, path, key_provider):
+    existing = read(root, digest, name, optional=True, key_provider=key_provider)
     if existing is None:
         sealed = _crypt(activity.encoded({"document": document, "name": name, "selection": digest,
-                         "mac": cleanup._mac(root, [digest, name, document])}), decrypt=False)
+                         "mac": cleanup._mac(root, [digest, name, document], key_provider)}), decrypt=False)
         if len(sealed) > _MAX_CONTROL:
             raise ValueError(_ERROR)
         fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".sealed-")
@@ -117,6 +120,6 @@ def _save_bound(root, digest, name, document, path):
                 pass
         finally:
             Path(temporary).unlink(missing_ok=True)
-        existing = read(root, digest, name)
+        existing = read(root, digest, name, key_provider=key_provider)
     if existing != document:
         raise ValueError(_ERROR)

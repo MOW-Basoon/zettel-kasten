@@ -7,6 +7,8 @@ import base64
 import hashlib
 import io
 import json
+import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -510,6 +512,98 @@ class CleanupOpenTests(unittest.TestCase):
         self.assertEqual(result["state"], "browser_opened")
         self.assertTrue(browser.called)
         self.assertNotIn("X-Amz", json.dumps(result))
+
+    @unittest.skipUnless(os.name == "nt", "uses Windows current-user receipt storage")
+    def test_open_blocks_before_browser_if_empty_marker_receipt_storage_is_unavailable(self):
+        from wom_kit import migration_review_control
+
+        self.open_fixture()
+        self.transport._access_key_id = "SYNTHETICACCESS"
+        self.transport._secret_access_key = "synthetic-secret-not-a-real-credential"
+        marker = self.root.parent / ".git"
+        marker.mkdir()
+        with (patch.object(migration_review_control, "_local_state_root", side_effect=OSError("not available")),
+              patch.object(opening.webbrowser, "open", return_value=True) as browser):
+            code, result = self.cli("object-storage-open", "--object-id", OID, "--store-ref", STORE,
+                                    "--approve", "--reviewed-by", REVIEWER)
+        self.assertNotEqual(code, 0, result)
+        browser.assert_not_called()
+        self.assertEqual(result["state"], "receipt_unavailable")
+        self.assertFalse(result["receipt_recorded"])
+        self.assertFalse(result["browser_dispatched"])
+        self.assertFalse((self.root / "profiles/local/remote-open").exists())
+        self.assertEqual(list(marker.iterdir()), [])
+        self.assertNotIn("X-Amz-", json.dumps(result))
+
+    @unittest.skipUnless(os.name == "nt", "uses Windows current-user receipt storage")
+    def test_open_reports_delivered_if_final_receipt_write_fails_after_browser(self):
+        from wom_kit import migration_review_control
+
+        self.open_fixture()
+        self.transport._access_key_id = "SYNTHETICACCESS"
+        self.transport._secret_access_key = "synthetic-secret-not-a-real-credential"
+        (self.root.parent / ".git").mkdir()
+        with tempfile.TemporaryDirectory() as directory:
+            private_state = Path(directory).resolve()
+            save = migration_review_control.save
+
+            def lose_terminal_receipt(root, digest, name, document, **kwargs):
+                if name == "open-result":
+                    raise OSError("synthetic terminal write failure")
+                return save(root, digest, name, document, **kwargs)
+
+            with (patch.object(migration_review_control, "_local_state_root", return_value=private_state),
+                  patch.object(migration_review_control, "save", side_effect=lose_terminal_receipt),
+                  patch.object(opening.webbrowser, "open", return_value=True) as browser):
+                code, result = self.cli("object-storage-open", "--object-id", OID, "--store-ref", STORE,
+                                        "--approve", "--reviewed-by", REVIEWER)
+            self.assertNotEqual(code, 0, result)
+            browser.assert_called_once()
+            self.assertEqual(result["state"], "browser_opened_receipt_unconfirmed", result)
+            self.assertTrue(result["browser_dispatched"])
+            self.assertFalse(result["receipt_recorded"])
+            self.assertTrue(result["remote_bytes_verified"])
+            self.assertNotIn("X-Amz-", json.dumps(result))
+            retained = [path.name for path in private_state.rglob("*") if path.is_file()]
+            self.assertEqual(retained, ["open-intent.bin"])
+            self.assertFalse((self.root / "profiles/local/remote-open").exists())
+
+    def test_open_preserves_nonempty_incomplete_git_marker_and_never_launches_browser(self):
+        self.open_fixture()
+        self.transport._access_key_id = "SYNTHETICACCESS"
+        self.transport._secret_access_key = "synthetic-secret-not-a-real-credential"
+        marker = self.root.parent / ".git"
+        marker.mkdir()
+        original = marker / "recovery-record"
+        original.write_bytes(b"operator recovery data")
+        with patch.object(opening.webbrowser, "open", return_value=True) as browser:
+            code, result = self.cli("object-storage-open", "--object-id", OID, "--store-ref", STORE,
+                                    "--approve", "--reviewed-by", REVIEWER)
+        self.assertNotEqual(code, 0, result)
+        browser.assert_not_called()
+        self.assertEqual(result["state"], "receipt_unavailable")
+        self.assertFalse(result["browser_dispatched"])
+        self.assertEqual(original.read_bytes(), b"operator recovery data")
+        self.assertFalse((self.root / "profiles/local/remote-open").exists())
+
+    def test_open_keeps_valid_repository_private_profile_ignore_requirement(self):
+        self.open_fixture()
+        self.transport._access_key_id = "SYNTHETICACCESS"
+        self.transport._secret_access_key = "synthetic-secret-not-a-real-credential"
+        subprocess.run(["git", "-C", str(self.root.resolve()), "init", "-q"], check=True,
+                       env=services.wom_kit_project_update_git_environment(), capture_output=True)
+        ignore = self.root / ".gitignore"
+        original = b"profiles/local/\n!profiles/local/remote-open/\n"
+        ignore.write_bytes(original)
+        with patch.object(opening.webbrowser, "open", return_value=True) as browser:
+            code, result = self.cli("object-storage-open", "--object-id", OID, "--store-ref", STORE,
+                                    "--approve", "--reviewed-by", REVIEWER)
+        self.assertNotEqual(code, 0, result)
+        browser.assert_not_called()
+        self.assertEqual(result["state"], "receipt_unavailable")
+        self.assertFalse(result["browser_dispatched"])
+        self.assertEqual(ignore.read_bytes(), original)
+        self.assertFalse((self.root / "profiles/local/remote-open").exists())
 
     def select_cleanup_key(self, key):
         self.eid = cleanup.entry_id(STORE, key)
