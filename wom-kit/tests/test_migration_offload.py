@@ -428,6 +428,14 @@ class MigrationOffloadTests(unittest.TestCase):
         self.git(linked, "add", "--", str(copy.relative_to(linked)))
         self.assert_owner_review_held(copy, oid, self.owner_review_options(copy, owner))
 
+    def test_owner_review_keeps_copy_inside_directory_tracked_as_gitlink(self):
+        owner, _, copy, oid = self.owner_review_fixture()
+        entry = self.source.relative_to(owner).as_posix()
+        commit = self.git(owner, "rev-parse", "HEAD")
+        self.git(owner, "update-index", "--add", "--cacheinfo", "160000", commit, entry)
+        self.assertIn("160000", self.git(owner, "ls-files", "--stage", "--", entry))
+        self.assert_owner_review_held(copy, oid, self.owner_review_options(copy, owner))
+
     def test_disjoint_unregistered_worktree_cannot_authorize_owner_review(self):
         owner, _, copy, oid = self.owner_review_fixture(with_outer_repository=False)
         unrelated = owner / "unrelated"
