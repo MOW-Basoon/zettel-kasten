@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.74 Review a full migration ledger and reclaim a restored managed copy
+
+Use the updated project launcher to review a full ledger, separately approve the verified physical copies, and check reclaimed bytes. A managed copy created by an older restore may stay protected if WOM cannot establish its identity.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0474-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.74/wom_kit-0.4.74-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.73 Review a migration copy in a project with filesystem links
 
 Update the project launcher, run the one-file review, and check the installation and individual link results before approving local cleanup.

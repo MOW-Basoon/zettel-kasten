@@ -405,7 +405,7 @@ class AliasReview:
                 self.owners[path] = tree_roots | tree_admins
             elif stat.S_ISDIR(info.st_mode):
                 row["kind"] = "directory"
-                if self.candidate.is_relative_to(target) or identity in parent_ids:
+                if (self.candidate is not None and self.candidate.is_relative_to(target)) or identity in parent_ids:
                     row["relation"] = "contains_copy"
                     raise ValueError("alias_directory_contains_copy")
                 tree_roots, tree_admins, nested = self._collect_tree(target)

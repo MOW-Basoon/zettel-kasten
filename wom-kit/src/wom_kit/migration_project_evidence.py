@@ -207,7 +207,7 @@ def _head_covers(root, commit, relative):
     return True
 
 
-def _check_owner(root, index, candidate, row):
+def _check_owner(root, index, candidate, row, batch=None):
     rc, raw = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
     head = raw.strip().decode("ascii")
     if rc:
@@ -219,7 +219,9 @@ def _check_owner(root, index, candidate, row):
         _git(root, "cat-file", "-e", "HEAD^{tree}")
     stamp = _index_stamp(index)
     _require(rc or stamp is not None)
-    if candidate.is_relative_to(root):
+    if batch is not None:
+        batch.read_owner(root, head, row)
+    elif candidate.is_relative_to(root):
         relative = candidate.relative_to(root)
         _require(relative.parts)
         _, names = _git(root, "ls-files", "-z", "--", ":(icase,literal)" + relative.parts[0],
@@ -239,7 +241,7 @@ def _check_owner(root, index, candidate, row):
 
 
 def project_evidence(project, archive, candidate, related_worktrees, *, initial_gaps=(), scan_project=True,
-                     candidate_identity=None):
+                     candidate_identity=None, batch=None):
     from .migration_git_aliases import AliasReview
     from .migration_git_discovery import discover
 
@@ -270,7 +272,7 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
     if project == project.parent or project in (profile, *profile.parents):
         scan_project = False
         gap(project, "project_boundary_too_broad")
-    aliases = AliasReview(project, candidate, candidate_identity)
+    aliases = batch.aliases if batch is not None else AliasReview(project, candidate, candidate_identity)
     if scan_project:
         roots, admins, discovered_gaps = discover(project, archive, candidate, related_worktrees, aliases=aliases)
     else:
@@ -313,7 +315,7 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
         report["repositories"].append(repository)
         try:
             _require(_safe_absolute(root) == root)
-            admin, common, _ = _worktree_layout(root, (candidate,))
+            admin, common, _ = _worktree_layout(root, () if batch is not None else (candidate,))
             known_admins.update((admin, common))
             registered, registration_gaps = _registered_roots(root)
             for path, reason in registration_gaps:
@@ -331,10 +333,12 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
                    "index": "unavailable", "head": "unavailable"}
             repository["worktrees"].append(row)
             try:
-                admin, actual_common, index = _worktree_layout(worktree, (candidate,))
+                admin, actual_common, index = _worktree_layout(worktree, () if batch is not None else (candidate,))
                 _require(actual_common == common)
                 known_admins.update((admin, actual_common))
-                owner = _check_owner(worktree, index, candidate, row)
+                owner = _check_owner(worktree, index, candidate, row, batch)
+                if batch is not None:
+                    batch.admins.update((admin, actual_common))
                 owner["admin_identity"] = activity._directory_state(admin)["identity"]
                 owner["common_identity"] = activity._directory_state(common)["identity"]
                 owners[worktree] = owner

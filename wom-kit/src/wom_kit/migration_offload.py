@@ -8,6 +8,7 @@ import stat
 import subprocess
 import unicodedata
 from collections import Counter
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from urllib.parse import unquote
@@ -22,6 +23,7 @@ from . import object_storage_restore as restore
 from . import object_storage_setup_registration as setup
 from . import migration_review_control as single_control
 from . import migration_single_git_review as single_git
+from . import migration_batch_git_review as batch_git
 from .remote_preservation_proof import PreservationVerifier, ProofStore
 from .operation_cancellation import checkpoint
 from .process_launch import noninteractive_creationflags
@@ -294,7 +296,9 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
         candidate = activity._safe_path(review_copy).resolve(strict=True)
         if not candidate.is_relative_to(source) or candidate == source:
             raise MigrationOffloadError("migration_git_review_scope_invalid")
-    elif related_worktrees or git_scope_complete or writers_quiescent:
+    elif ((related_worktrees and only is not None) or git_scope_complete or writers_quiescent):
+        raise MigrationOffloadError("migration_git_review_scope_invalid")
+    if len(related_worktrees) > 64 or any(not Path(p).is_absolute() for p in related_worktrees):
         raise MigrationOffloadError("migration_git_review_scope_invalid")
     if not source.is_dir() or root.resolve().is_relative_to(source):
         raise MigrationOffloadError("migration_source_root_invalid")
@@ -360,7 +364,7 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
             held.append({"path": str(path), "reason": "protected_file", "size": entry["size"]})
             continue
         try:
-            state = activity.file_state(path, allow_link_group=candidate is not None)
+            state = activity.file_state(path, allow_link_group=candidate is not None or only is None)
         except (activity.ActivityCleanupError, OSError):
             held.append({"path": str(path), "reason": "local_identity_unavailable", "size": entry["size"]})
             continue
@@ -399,6 +403,8 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
             # This mode exclusively re-reviews a file actually held by the Git boundary.
             raise MigrationOffloadError("migration_git_review_hold_required")
         _review_held_copy(root.resolve(), source, candidate, related_worktrees or (), inventory)
+    elif only is None:
+        batch_git.classify(root.resolve(), source, inventory, tuple(sorted(set(map(Path, related_worktrees)))))
     return inventory
 
 
@@ -466,6 +472,8 @@ def local_preview(inventory):
 
 def _git_diagnostic(inventory):
     result = {"git_protection": inventory["git_protection"]} if "git_protection" in inventory else {}
+    if "git_batch_review" in inventory:
+        result["git_batch_review"] = inventory["git_batch_review"]
     if "git_scope_review" in inventory:
         result["git_scope_review"] = inventory["git_scope_review"]
     if inventory.get("single_copy_evidence") and inventory["matches"]:
@@ -476,6 +484,8 @@ def _git_diagnostic(inventory):
 
 
 def _git_actions(inventory):
+    if inventory.get("git_batch_review", {}).get("eligible_count"):
+        return ["Review the eligible copy count and bytes. Keep files with unresolved Git or filesystem evidence in place."]
     if "git_protection" not in inventory:
         return []
     if inventory["git_protection"]["state"] == "independently_reviewed":
@@ -516,6 +526,9 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
     held = [item for item in inventory["held"] if not item.get("remote_check_only")]
     candidates = [*inventory["matches"], *(item for item in inventory["held"] if item.get("remote_check_only"))]
     outcomes = Counter()
+    # An immutable observation within this review can cover multiple physical
+    # names for the same object. Apply still verifies each copy before removal.
+    batch_reads = {} if inventory.get("batch_git_evidence") else None
     verified_bytes = 0
     for index, item in enumerate(candidates, 1):
         heartbeat()
@@ -527,9 +540,14 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
         except cleanup.ObjectStorageCleanupError as error:
             state = reason = error.code
         else:
-            evidence = verifier.verify(key=item["remote_key"], object_id=item["object_id"], size=item["size"],
-                                       heartbeat=heartbeat)
-            state = evidence["state"]
+            key = (item["remote_key"], item["object_id"], item["size"])
+            state = batch_reads.get(key) if batch_reads is not None else None
+            if state is None:
+                evidence = verifier.verify(key=item["remote_key"], object_id=item["object_id"], size=item["size"],
+                                           heartbeat=heartbeat)
+                state = evidence["state"]
+                if batch_reads is not None:
+                    batch_reads[key] = state
             reason = "remote_" + state
         outcomes[state] += 1
         if state == "verified_match":
@@ -561,6 +579,11 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
              "selection": args.only or "all_sessions"}
     if inventory.get("single_copy_requested"):
         scope["single_copy_key_map"] = str(activity._safe_path(args.migration_key_map).resolve(strict=True))
+    batch = bool(inventory.get("batch_git_evidence"))
+    if batch:
+        key_map = activity._safe_path(args.migration_key_map).resolve(strict=True)
+        scope["batch_key_map"] = str(key_map)
+        scope["batch_key_map_sha256"] = _key_map_sha256(key_map)
     review_digest = activity.digest({"scope": scope, "inventory": inventory})
     preview = {**local_preview(inventory), "plan_sha256": review_digest, "next_safe_actions": [
         "Run the same verification with --approve, --reviewed-by and --expected-manifest-sha256 set to this plan.",
@@ -578,10 +601,12 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
                            expected_plan_sha256=review_digest, expected_exact_approval_plan_sha256=binding.plan_sha256,
                            expected_exact_approval_target_binding_sha256=binding.target_binding_sha256)
         single = bool(inventory.get("single_copy_requested"))
-        persist = not single and _archive_selection_storage_available(root, inventory)
+        persist = not single and not batch and _archive_selection_storage_available(root, inventory)
         checked = verify_inventory(root, inventory, provider=args.provider_kind, store_ref=args.registered_store_ref,
                                    remote_binding=remote, transport=transport_factory(), execution_sha256=review_digest,
                                    heartbeat=checkpoint, progress=progress, persist_proofs=persist)
+        if batch and checked["matches"]:
+            batch_git.reassess(root.resolve(), Path(scope["folder"]), checked)
         selected = checked["matches"]
         if single and selected:
             try:
@@ -602,7 +627,7 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
                 selected = checked["matches"] = []
         selection_digest = None
         schema = "wom-kit/migration-offload-verified/v1"
-        if persist or (single and selected):
+        if persist or ((single or batch) and selected):
             needed = _pending_locations(root, {item["object_id"]: item["remote_key"] for item in selected}, scope)
             document = {"schema": schema, "scope": scope, "review_sha256": review_digest,
                         "inventory": checked, "adoption_required": needed}
@@ -610,7 +635,9 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
                 raise MigrationOffloadError("migration_selection_too_large")
             selection_digest = activity.digest(document)
             directory = _selection_directory(selection_digest)
-            if single:
+            if batch:
+                single_control.save(root, selection_digest, "batch-selection", document)
+            elif single:
                 single_control.save(root, selection_digest, "selection", document)
             else:
                 _write_verified_key_map(root, needed, directory)
@@ -667,6 +694,11 @@ def _write_verified_key_map(root, selected, directory):
                                       max_bytes=adoption._MAX_KEY_MAP_BYTES)
 
 
+def _key_map_sha256(path):
+    return adoption._plain_file_sha256(path, max_bytes=adoption._MAX_KEY_MAP_BYTES,
+                                      code="migration_key_map_invalid")
+
+
 def _pending_locations(root, selected, scope):
     _, groups = preservation._read_manifest_groups(root, progress=None)
     pending = {}
@@ -679,22 +711,50 @@ def _pending_locations(root, selected, scope):
     return pending
 
 
-def _connect_verified_locations(root, selected, needed, directory, scope, reviewer, factory):
+def _check_batch_adoption(root, scope, inventory, pending):
+    # Adoption updates the archive before local cleanup asks for its separate
+    # approval. Only propose locations that still have a reviewed local copy.
+    try:
+        group = batch_git.checked_group(root.resolve(), Path(scope["folder"]), inventory["batch_git_evidence"])
+    except (OSError, RuntimeError, ValueError) as error:
+        raise MigrationOffloadError(_single_hold_reason(error)) from None
+    unconfirmed = set(pending)
+    for item in inventory["matches"]:
+        if item["object_id"] not in unconfirmed:
+            continue
+        try:
+            if not group.reason(item) and activity.file_state(item["path"]) == item["state"]:
+                unconfirmed.remove(item["object_id"])
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if unconfirmed:
+        raise MigrationOffloadError("migration_local_copy_changed")
+
+
+def _connect_verified_locations(root, selected, needed, directory, scope, reviewer, factory, inventory):
     """Finish the separate adoption decision before asking to delete local files."""
     pending = _pending_locations(root, selected, scope)
     if not pending:
         return
-    if pending != needed:
+    batch = "batch_key_map" in scope
+    if pending != needed and not (batch and pending.items() <= needed.items()):
         raise MigrationOffloadError("migration_adoption_selection_changed")
-    if "single_copy_key_map" in scope:
+    options = {}
+    if batch:
+        _check_batch_adoption(root, scope, inventory, pending)
+        key_map = activity._safe_path(scope["batch_key_map"])
+        only = None
+        options["selected_object_ids"] = frozenset(pending)
+    elif "single_copy_key_map" in scope:
         key_map = activity._safe_path(scope["single_copy_key_map"])
         only = scope["selection"]
     else:
         key_map = services.archive_internal_path(root, directory + "/verified-key-map.jsonl")
         only = None
     plan = adoption.plan_object_storage_formal_adoption(root, key_map_path=key_map, only=only,
-        provider_kind=scope["provider"], store_ref=scope["store"])
-    if {spec.object_id: spec.remote_key for spec in plan.specs} != needed:
+        provider_kind=scope["provider"], store_ref=scope["store"], **options)
+    if (batch and plan.key_map_sha256 != scope["batch_key_map_sha256"] or
+            {spec.object_id: spec.remote_key for spec in plan.specs} != pending):
         raise MigrationOffloadError("migration_adoption_selection_changed")
     if plan.adoption_specs:
         result = adoption.execute_object_storage_formal_adoption(plan, reviewer_claim=reviewer, transport_factory=factory)
@@ -711,8 +771,12 @@ def cleanup_selection(root, args, factory):
     directory = _selection_directory(digest)
     relative = directory + "/selection.json"
     record = None
+    batch = False
     if not os.path.lexists(services.archive_internal_path(root, relative)):
         record = single_control.read(root, digest, "selection", optional=True)
+        if record is None:
+            record = single_control.read(root, digest, "batch-selection", optional=True)
+            batch = record is not None
     external = record is not None
     if not external:
         _require_private_path(root, relative)
@@ -727,9 +791,14 @@ def cleanup_selection(root, args, factory):
         raise MigrationOffloadError("migration_selection_scope_changed")
     targets = inventory["matches"]
     evidence = inventory.get("single_copy_evidence")
-    if external != bool(evidence) or external != bool(scope.get("single_copy_key_map")):
+    if (external != (bool(evidence) or batch) or bool(evidence) != bool(scope.get("single_copy_key_map")) or
+            batch != bool(inventory.get("batch_git_evidence")) or batch != bool(scope.get("batch_key_map"))):
         raise MigrationOffloadError("migration_selection_invalid")
-    if external:
+    if batch:
+        if (evidence or scope["selection"] != "all_sessions" or not targets or
+                _key_map_sha256(activity._safe_path(scope["batch_key_map"])) != scope["batch_key_map_sha256"]):
+            raise MigrationOffloadError("migration_selection_scope_changed")
+    if evidence:
         if (len(targets) != 1 or evidence["candidate"] != targets[0]["path"] or
                 scope["selection"] != targets[0]["object_id"]):
             raise MigrationOffloadError("migration_selection_invalid")
@@ -755,7 +824,7 @@ def cleanup_selection(root, args, factory):
         "next_safe_actions": ["Check the selected count and bytes, then use --approve with this selection SHA-256 and your reviewer label."]
                              if targets else ["Review the held reasons before repeating remote verification."]}
     if args.dry_run or not targets:
-        if external:
+        if evidence:
             preview["reviewed_copy"] = str(candidate.relative_to(scope["folder"]))
             preview["reviewed_object_id"] = scope["selection"]
         return preview
@@ -769,7 +838,7 @@ def cleanup_selection(root, args, factory):
     binding = plan_digest_approval_binding(operation, digest)
 
     selected = {item["object_id"]: item["remote_key"] for item in targets}
-    _connect_verified_locations(root, selected, record["adoption_required"], directory, scope, reviewer, factory)
+    _connect_verified_locations(root, selected, record["adoption_required"], directory, scope, reviewer, factory, inventory)
 
     def apply(claim):
         cleanup._authorize(root, operation=operation.value, reviewed_by=reviewer, exact_human_approval_claim=claim,
@@ -786,8 +855,14 @@ def _single_hold_reason(error):
     return reason if re.fullmatch(r"migration_git_review_[a-z_]+", reason) else "migration_git_review_evidence_unavailable"
 
 
-def _revalidate_git_for_deletion(source, path, *, root=None, evidence=None):
+def _revalidate_git_for_deletion(source, path, *, root=None, evidence=None, batch_guard=None):
     from .legacy_cleanup_bound_delete import LegacyCleanupBoundDeleteError
+    if batch_guard is not None:
+        try:
+            batch_guard.check(path)
+        except (OSError, ValueError, RuntimeError):
+            raise LegacyCleanupBoundDeleteError("migration_git_review_evidence_changed") from None
+        return
     if evidence is not None:
         try:
             single_git.revalidate(root.resolve(), source, path, evidence)
@@ -811,25 +886,24 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
     targets = inventory["matches"]
     retained = Counter()
     independent = inventory.get("single_copy_evidence")
+    batch = inventory.get("batch_git_evidence")
     deleted = freed = already = 0
     for start in range(0, len(targets), 128):
         checkpoint()
         chunk = targets[start:start + 128]
         leases = [("object", item["object_id"]) for item in chunk]
-        with TargetLeases(root, leases, heartbeat=checkpoint), exact_operation_writer_lock(root, heartbeat=checkpoint):
+        with (TargetLeases(root, leases, heartbeat=checkpoint),
+              exact_operation_writer_lock(root, heartbeat=checkpoint), ExitStack() as monitors):
             if activity._directory_state(source) != scope["folder_state"]:
                 raise MigrationOffloadError("migration_source_root_changed")
-            _, groups = preservation._read_manifest_groups(root, progress=None)
-            draft = offload._draft_retention_evidence(root)
-            if draft.unreadable_draft_count or draft.unreadable_fidelity_receipt_count:
-                raise MigrationOffloadError("migration_retention_evidence_unreadable")
-            pending = []
+            remaining = []
             for item in chunk:
-                oid, path = item["object_id"], Path(item["path"])
+                path = Path(item["path"])
                 if not path.is_relative_to(source) or path == source:
                     raise MigrationOffloadError("migration_selection_invalid")
                 prefix = directory + "/" + activity.digest(item)[7:]
-                receipt = _existing_deletion_receipt(root, prefix, digest, path, external=bool(independent))
+                receipt = _existing_deletion_receipt(root, prefix, digest, path, external=bool(independent or batch),
+                                                     batch_item=item if batch else None)
                 if receipt is not None:
                     if receipt != {"selection": digest, "item": activity.digest(item)}:
                         raise MigrationOffloadError("migration_receipt_invalid")
@@ -838,6 +912,29 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
                     else:
                         already += 1
                     continue
+                remaining.append(item)
+            if not remaining:
+                continue
+            guard = None
+            if batch:
+                from .migration_batch_change_guard import BatchGuard
+                try:
+                    group = batch_git.checked_group(root.resolve(), source, batch)
+                    guard = monitors.enter_context(BatchGuard(group))
+                    # Bind fresh ownership, local references and drafts while the
+                    # monitors are armed. Only previously selected removals are allowed.
+                    group = batch_git.checked_group(root.resolve(), source, batch)
+                    guard.seal(group)
+                except (OSError, ValueError, RuntimeError):
+                    retained["migration_git_review_evidence_changed"] += len(remaining)
+                    continue
+            _, groups = preservation._read_manifest_groups(root, progress=None)
+            draft = offload._draft_retention_evidence(root)
+            if draft.unreadable_draft_count or draft.unreadable_fidelity_receipt_count:
+                raise MigrationOffloadError("migration_retention_evidence_unreadable")
+            pending = []
+            for item in remaining:
+                oid, path = item["object_id"], Path(item["path"])
                 if not os.path.lexists(path) or oid in draft.referenced or oid in draft.fidelity_sources:
                     retained["missing_or_protected"] += 1
                     continue
@@ -850,6 +947,8 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
                     continue
                 pending.append(item)
             checked = protect_local_references(root, {"matches": pending, "held": [], "folder": str(source)})
+            if batch and pending:
+                batch_git.reconsider(group, checked)
             if independent and pending:
                 # A previously eligible copy must still pass all non-Git local
                 # protections, then match the exact Git evidence that was signed.
@@ -861,11 +960,16 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
                     checked["matches"] = []
             for item in checked["held"]:
                 retained[item["reason"]] += 1
-            proofs = None if independent else ProofStore(root)
+            proofs = None if independent or batch else ProofStore(root)
             _check_binding(root, scope["provider"], scope["store"], scope["remote"], transport)
+            verifier = PreservationVerifier(transport, store_ref=scope["store"],
+                                            execution_sha256=digest, proof_store=proofs)
             for item in checked["matches"]:
                 checkpoint()
                 path = Path(item["path"])
+                if guard and guard.changed:
+                    retained["migration_git_review_evidence_changed"] += 1
+                    continue
                 try:
                     cleanup.assert_remote_available(root, store_ref=scope["store"], remote_key=item["remote_key"],
                                                     object_id=item["object_id"])
@@ -873,10 +977,8 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
                     retained[error.code] += 1
                     continue
                 # Each removal checks its own validator or obtains a fresh whole GET.
-                verifier = PreservationVerifier(transport, store_ref=scope["store"],
-                                                execution_sha256=digest, proof_store=proofs)
                 fresh = verifier.verify(key=item["remote_key"], object_id=item["object_id"],
-                                        size=item["size"], heartbeat=checkpoint)
+                                        size=item["size"], heartbeat=checkpoint, require_current=True)
                 if fresh["state"] != "verified_match":
                     retained["remote_" + fresh["state"]] += 1
                     continue
@@ -884,12 +986,14 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
                 receipt = {"selection": digest, "item": activity.digest(item)}
                 if independent:
                     single_control.save(root, digest, "intent", receipt)
+                elif batch:
+                    _batch_receipt(root, digest, item, "intent", receipt)
                 else:
                     cleanup._save_signed(root, prefix + "-intent.json", receipt)
                 try:
                     _delete_exact_approved_file(source, path, item["state"], expected_streams=[],
                                                revalidate_deletion=partial(_revalidate_git_for_deletion, source, path,
-                                                                           root=root, evidence=independent))
+                                                       root=root, evidence=independent, batch_guard=guard))
                 except Exception as error:
                     if not os.path.lexists(item["path"]):
                         raise MigrationOffloadError("migration_local_outcome_requires_review") from error
@@ -902,6 +1006,9 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
                     continue
                 if independent:
                     single_control.save(root, digest, "done", receipt)
+                elif batch:
+                    guard.retired.add(path)
+                    _batch_receipt(root, digest, item, "done", receipt)
                 else:
                     cleanup._save_signed(root, prefix + "-done.json", receipt)
                 deleted += 1
@@ -912,7 +1019,21 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory):
             "held_reasons": dict(retained), "managed_folder_selected_bytes": 0}
 
 
-def _existing_deletion_receipt(root, prefix, digest, path, *, external):
+def _batch_receipt(root, digest, item, kind, document=None):
+    # Two physical copies of one object require two independent journals.
+    binding = activity.digest([digest, activity.digest(item)])
+    name = "batch-" + kind
+    if document is None:
+        return single_control.read(root, binding, name, optional=True)
+    single_control.save(root, binding, name, document)
+
+
+def _existing_deletion_receipt(root, prefix, digest, path, *, external, batch_item=None):
+    if batch_item is not None:
+        done = _batch_receipt(root, digest, batch_item, "done")
+        if done is not None or os.path.lexists(path):
+            return done
+        return _batch_receipt(root, digest, batch_item, "intent")
     if external:
         done = single_control.read(root, digest, "done", optional=True)
         if done is not None or os.path.lexists(path):

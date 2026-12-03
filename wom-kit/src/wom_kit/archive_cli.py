@@ -19174,9 +19174,10 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
     related = getattr(args, "related_git_worktree", None) or ()
     complete = getattr(args, "affirm_git_scope_complete", False)
     quiescent = getattr(args, "affirm_external_writers_quiescent", False)
-    if any((review_copy, related, complete, quiescent)) and not (
-        review_copy and args.only and all(migration_inputs)
-    ):
+    single_review = bool(review_copy and args.only and all(migration_inputs))
+    batch_review = bool(args.all_sessions and all(migration_inputs))
+    if ((review_copy or complete or quiescent) and not single_review or
+            related and not (single_review or batch_review)):
         return _object_storage_offload_cli_error(args, "migration_git_review_scope_incomplete")
     ledger_fields = [getattr(args, field, None) for field in ("migration_sha256_field", "migration_size_field")]
     if any(field is not None for field in ledger_fields) and not all(migration_inputs):
@@ -19387,6 +19388,12 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         print(f"Selected object ID: {result.get('reviewed_object_id')}")
     if report := result.get("git_scope_review"):
         _print_migration_git_scope(report)
+    if batch := result.get("git_batch_review"):
+        print(f"Current Git review: {batch['candidate_count']} migration copies checked, "
+              f"{batch['eligible_count']} cleared locally, {batch['held_count']} held.")
+        for gap in batch.get("scope", {}).get("gaps", []):
+            path = json.dumps(gap["path"], ensure_ascii=False)
+            print(f"Git evidence gap at {path}: {gap['reason']}")
     if result.get("state") == "local_inventory_matched":
         folder = result["migration_folder"]
         managed = result["managed_folder"]
