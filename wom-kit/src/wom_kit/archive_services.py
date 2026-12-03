@@ -119169,6 +119169,15 @@ def _wom_kit_project_update_restore_eol_overrides(
     return True
 
 
+def wom_kit_project_update_pin_locations(project_root: Path, mirror_path: Path) -> tuple[tuple[str, Path], ...]:
+    """The updater always maintains the project pin and updates the other pins only if present."""
+    return (
+        ("project_pin", project_root / ".zettel-kasten" / "installed-version.txt"),
+        ("source_mirror_pin", mirror_path / "installed-version.txt"),
+        ("legacy_project_pin", project_root / "installed-version.txt"),
+    )
+
+
 def wom_kit_project_update_pin_matches_snapshot(
     project_root: Path,
     spec: dict[str, Any],
@@ -140109,58 +140118,17 @@ def _wom_kit_project_version_update_legacy_core_generator(
                     )
 
     pin_specs: list[dict[str, Any]] = []
-    project_pin_path = metadata_root / "installed-version.txt"
-    pin_specs.append(
-        {
-            "path": project_pin_path,
-            "logical": (
-                ".zettel-kasten/installed-version.txt"
-                if root_label == "inspection_root"
-                else f"{root_label}/.zettel-kasten/installed-version.txt"
-            ),
-            "role": "project_pin",
-        }
-    )
-    mirror_pin_path = mirror_path / "installed-version.txt"
-    mirror_pin_observation = wom_kit_real_path_kind_observation(
-        project_root,
-        mirror_pin_path,
-    )
-    if mirror_pin_observation["state"] == "unavailable":
-        blockers.append(
-            "A recognized installed-version pin location could not be observed safely."
-        )
-    elif not (
-        mirror_pin_observation["state"] == "passed"
-        and mirror_pin_observation["kind"] == "missing"
-    ):
-        pin_specs.append(
-            {
-                "path": mirror_pin_path,
-                "logical": f"{mirror_logical}/installed-version.txt",
-                "role": "source_mirror_pin",
-            }
-        )
-    legacy_pin_path = project_root / "installed-version.txt"
-    legacy_pin_observation = wom_kit_real_path_kind_observation(
-        project_root,
-        legacy_pin_path,
-    )
-    if legacy_pin_observation["state"] == "unavailable":
-        blockers.append(
-            "A recognized installed-version pin location could not be observed safely."
-        )
-    elif not (
-        legacy_pin_observation["state"] == "passed"
-        and legacy_pin_observation["kind"] == "missing"
-    ):
-        pin_specs.append(
-            {
-                "path": legacy_pin_path,
-                "logical": "installed-version.txt" if root_label == "inspection_root" else f"{root_label}/installed-version.txt",
-                "role": "legacy_project_pin",
-            }
-        )
+    for role, path in wom_kit_project_update_pin_locations(project_root, mirror_path):
+        if role != "project_pin":
+            observation = wom_kit_real_path_kind_observation(project_root, path)
+            if observation["state"] == "unavailable":
+                blockers.append("A recognized installed-version pin location could not be observed safely.")
+                continue
+            if observation["state"] == "passed" and observation["kind"] == "missing":
+                continue
+        relative = path.relative_to(project_root).as_posix()
+        logical = relative if root_label == "inspection_root" else f"{root_label}/{relative}"
+        pin_specs.append({"path": path, "logical": logical, "role": role})
 
     for spec in pin_specs:
         path = spec["path"]

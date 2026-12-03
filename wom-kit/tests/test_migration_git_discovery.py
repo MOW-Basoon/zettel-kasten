@@ -22,9 +22,13 @@ class MigrationGitDiscoveryTests(unittest.TestCase):
         (self.project / ".git").mkdir()
         home = self.base / "home"
         home.mkdir()
-        user_config = patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home)})
-        user_config.start()
-        self.addCleanup(user_config.stop)
+        for name in ("HOME", "XDG_CONFIG_HOME"):
+            previous = os.environ.get(name)
+            if previous is None:
+                self.addCleanup(os.environ.pop, name, None)
+            else:
+                self.addCleanup(os.environ.__setitem__, name, previous)
+            os.environ[name] = str(home)
         environment = discovery.services.wom_kit_project_update_git_environment()
         environment["GIT_CONFIG_NOSYSTEM"] = "1"
         system_config = patch.object(discovery.services, "wom_kit_project_update_git_environment",
@@ -76,7 +80,7 @@ class MigrationGitDiscoveryTests(unittest.TestCase):
         _, _, gaps = self.inspect()
         self.assertIn((missing, "git_registered_path_unavailable"), gaps)
 
-    def test_linked_directory_is_reported_without_scanning_target(self):
+    def test_disjoint_linked_worktree_is_included_in_discovery(self):
         external = self.base / "external"
         self.git("init", "-q", external)
         link = self.project / "shortcut"
@@ -86,5 +90,5 @@ class MigrationGitDiscoveryTests(unittest.TestCase):
         else:
             link.symlink_to(external, target_is_directory=True)
         roots, _, gaps = self.inspect()
-        self.assertNotIn(external, roots)
-        self.assertIn((link, "linked_directory_not_scanned"), gaps)
+        self.assertIn(external, roots)
+        self.assertEqual(gaps, [])

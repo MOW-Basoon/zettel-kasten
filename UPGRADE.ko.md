@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.73 외부 폴더 연결을 유지한 채 이관 파일 한 개 확인
+
+프로젝트 실행기는 공식 업데이트로 기록된 버전과 파일·폴더 연결의 대상을 확인합니다. 단건 미리보기에서 연결별 결과와 확보할 용량을 확인한 뒤 그 사본의 정리를 별도로 승인하세요.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0473-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.73/wom_kit-0.4.73-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.72 과거 Git 설정을 모를 때 이관 파일 한 개 확인
 
 프로젝트 실행기를 업데이트하면 과거 Git 설정을 기억하지 못해도 파일 하나를 검사할 수 있습니다. WOM이 확인한 작업트리, 보류 사유, 확보할 용량을 확인한 뒤 해당 파일의 정리를 별도로 승인하세요.

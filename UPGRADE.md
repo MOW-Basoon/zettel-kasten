@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.73 Review a migration copy in a project with filesystem links
+
+Update the project launcher, run the one-file review, and check the installation and individual link results before approving local cleanup.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0473-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.73/wom_kit-0.4.73-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.72 Inspect a migration file when past Git settings are unknown
 
 Review the current worktrees and the exact file without certifying past Git settings. Check the reported bytes before separately approving cleanup.

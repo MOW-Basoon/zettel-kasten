@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Current v0.4.72 candidate: inspect current Git evidence for one migration copy (letter 191): read-only Git discovery, per-worktree tracking results, and separate approval for one physical copy. [Release scope](releases/v0.4.72.md). Other ongoing requests are not included in this claim.
-Version: v0.4.72 implementation and release scope
+Current v0.4.73 candidate: review migration copies with optional installation pins and filesystem links (letter 192): shared installation evidence and per-link physical and Git checks for one approved copy. [Release scope](releases/v0.4.73.md). Other ongoing requests are not included in this claim.
+Version: v0.4.73 implementation and release scope
 
-Status: v0.4.72 candidate: inspect current Git evidence for one migration copy (letter 191); [release scope](releases/v0.4.72.md).
+Status: v0.4.73 candidate: review migration copies with optional installation pins and filesystem links (letter 192); [release scope](releases/v0.4.73.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04
