@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.72 과거 Git 설정을 모를 때 이관 파일 한 개 확인
+
+프로젝트 실행기를 업데이트하면 과거 Git 설정을 기억하지 못해도 파일 하나를 검사할 수 있습니다. WOM이 확인한 작업트리, 보류 사유, 확보할 용량을 확인한 뒤 해당 파일의 정리를 별도로 승인하세요.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0472-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.72/wom_kit-0.4.72-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.71 빈 Git 표식 아래 이관 사본 한 개 재심사
 
 이전에 보류된 한 파일의 경로와 Git 보호 근거를 다시 확인할 수 있습니다. 심사 결과에 표시된 파일과 용량을 확인한 뒤 해당 사본의 정리를 별도로 승인하세요.

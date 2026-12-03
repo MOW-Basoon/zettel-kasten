@@ -42,40 +42,44 @@ $verified.managed_folder
 
 이 단계는 R2에서 바이트를 순서대로 읽어 전체 크기와 SHA-256을 확인한다. 검증 기록은 아카이브의 비공개 로컬 프로필에 저장한다. 중단되면 같은 입력으로 검증을 다시 시작한다. 저장된 검증 기록과 R2의 버전 표시가 모두 일치하면 이전 결과를 재사용한다. 원격 누락·내용 불일치·키 충돌·로컬 경로 의존이 있는 항목은 보류 사유에 나온다. 누락된 키는 옛 장부와 현재 버킷에서 확인하고, 로컬 경로에만 연결된 자료는 zet의 오브제 연결을 먼저 확인한다.
 
-검증 결과에서 R2 내용이 일치한 사본 수(`remote_verified_count`)와 정리 승인에 포함할 수 있는 사본 수(`verified_count`)를 각각 확인한다. 한 파일이 R2와 일치해도 로컬 보호 여부가 불분명하면 전자는 1, 후자는 0이다. 이 경우 아래 정리 단계는 건너뛴다. 검증 기록을 안전하게 저장할 수 없어 `selection_sha256`이 비어 있을 때도 PC 사본은 그대로 둔다.
+검증 결과에서 R2 내용이 일치한 사본 수(`remote_verified_count`)와 정리 승인에 포함할 수 있는 사본 수(`verified_count`)를 각각 확인한다. 한 파일이 R2와 일치해도 로컬 보호 여부가 불분명하면 전자는 1, 후자는 0이다. 빈 Git 표식 때문에 보류됐다면 다음 단건 검사로 진행한다. 다른 사유로 보류된 파일은 표시된 이유를 확인한다. 검증 기록을 안전하게 저장할 수 없어 `selection_sha256`이 비어 있을 때도 PC 사본은 그대로 둔다.
 
-#### R2와 일치한 한 파일이 빈 Git 표식 때문에 보류된 경우
+#### 과거 Git 설정을 모를 때 보류된 한 파일 다시 확인하기
 
-v0.4.71부터 같은 자리에 있는 파일 한 개를 다시 심사할 수 있다. 프로젝트 고정 실행기를 업데이트하고 새 PowerShell에서 버전을 확인한다. 아래 명령의 `$project`는 아카이브와 이관 폴더를 함께 담은 실제 프로젝트 경로이고, `$copy`는 1단계에서 선택한 오브제에 해당하는 **실제 파일 하나의 절대 경로**다. 같은 내용의 사본이 여러 개면 정리할 위치 하나만 지정한다.
+v0.4.72에서는 프로젝트 실행기로 파일 하나를 지정하면 WOM이 현재 확인할 수 있는 Git 근거를 조사한다. 예전에 별도 저장소를 만들었는지 기억하지 못해도 시작할 수 있다. 빈 `.git` 폴더를 그대로 둔다. 이전 버전에서 받은 단일 사본 선택값이 있다면 새 버전에서 다시 검사한다.
+
+아래 `$project`는 아카이브와 이관 폴더를 담은 프로젝트다. `$copy`에는 앞 단계에서 R2와 대조한 **PC 파일 하나의 실제 전체 경로**를 지정한다. 같은 내용의 사본이 여러 개 있어도 여기서 지정한 위치만 재검토한다.
 
 ```powershell
 $project = 'D:\sample'
 $wom = Join-Path $project '.zettel-kasten\bin\archive.cmd'
 & $wom --version
 $copy = Join-Path $source '여행\원본영상.mp4'
-$related = @()
+$recheck = @('--review-git-copy', $copy)
+# 알고 있는 추가 작업트리가 있으면 아래처럼 경로마다 한 번씩 추가한다.
+# $recheck += @('--related-git-worktree', 'D:\history\working-copy')
+
+$plan = & $wom object-storage-offload $archive @scope @connection @recheck --verify-migration --dry-run --format json | ConvertFrom-Json
+$plan.git_scope_review | ConvertTo-Json -Depth 8
 ```
 
-먼저 이 프로젝트와 이관 자료의 Git 저장소를 관리하는 사람에게 아래 두 가지를 확인한다. 개인 프로젝트를 직접 관리한다면 본인이 확인할 수 있다.
+`repositories`에서 WOM이 찾은 저장소와 연결 작업트리를 확인한다. WOM은 프로젝트 안의 Git 표식, 상위 저장소, Git 유지보수나 Scalar에 등록된 현재 경로, 직접 추가한 경로를 조사하고 Git에 연결 작업트리 목록을 요청한다. Git의 **인덱스**는 다음 커밋에 넣을 파일 목록이고, **HEAD**는 마지막 커밋이다. 작업트리가 사본 경로를 포함하면 두 목록에서 그 경로와 그 상위 항목을 확인한다. `disjoint`는 해당 작업트리 밖에 있는 사본이라는 뜻이다. 다른 곳에 이름이 같은 파일이 있어도 물리적 경로가 다르다.
 
-1. 이 파일이 속할 수 있는 저장소와 연결 작업트리의 목록이 완전한가? 다른 디스크에 따로 둔 Git 관리 폴더나 별도의 인덱스도 확인한다. 일반 작업트리가 추가로 있다면 예를 들어 `$related += @('--related-git-worktree', 'D:\history\working-copy')`로 실제 루트를 하나씩 넣는다. 프로젝트 고정판의 소스 저장소와 상위 경로에서 발견한 저장소의 연결 작업트리는 WOM이 직접 조회한다.
-2. 검토부터 정리 완료까지 다른 Git 작업과 이 파일을 바꿀 동기화·편집 작업을 멈출 수 있는가? 확인이 끝난 뒤에만 아래 두 확인 옵션을 사용한다.
+`gaps`에는 현재 조사를 끝내지 못한 경로와 이유가 나온다. 예를 들어 등록된 작업트리를 읽을 수 없다면 해당 경로가 연결돼 있는지 확인한 뒤 다시 검사한다. `limits`는 조사가 닿지 않는 범위를 알려 준다. 등록되지 않은 외부 저장소, 분리된 디스크, 과거의 임시 Git 설정이 여기에 해당한다. 실제 파일을 관리하는 외부 작업트리를 알고 있으면 `--related-git-worktree`로 추가한다. 읽기 전용 검사에는 삭제 승인이나 과거 범위에 대한 확인이 필요 없다.
 
-관리자가 범위를 모르면 PC 사본을 보존한다. 원래 저장소를 관리하거나 백업한 사람에게 해당 경로를 담당했던 저장소의 **실제 작업트리 루트**, 연결 작업트리 목록, 파일이 현재 인덱스나 마지막 커밋(`HEAD`)에 들어 있는지 확인할 수 있는 접근 권한 또는 복구 자료를 요청한다. 별도 인덱스나 분리된 Git 관리 폴더를 사용한 이력이 있고 현재 상태를 검증할 수 없다면 계속 보류한다. 앞서 두 Git 명령이 반환한 종료 코드 128만으로는 이 확인을 대신할 수 없다.
-
-Git이 실제로 사용하는 관리 파일과 서브모듈 아래 파일도 보호 대상이다. 관련 저장소가 다른 경로의 Git 오브제 저장소를 빌려 쓰는 경우(`objects/info/alternates`)에는 이 버전이 전체 범위를 확인할 수 없어 보류한다. 저장소 관리자에게 그 외부 경로와 사용 용도를 확인하고 사본을 유지한다.
+계획이 나오면 아래 명령으로 R2 내용을 대조한다. 이 승인은 **원격 내용 확인**에만 쓰인다. `git_scope_review.decision`은 로컬 Git 판단이고, 최종 정리 가능 수와 확보할 용량은 `migration_folder`의 `verified_count`, `verified_bytes`다. 근거가 부족하거나 Git이 추적하는 파일은 PC에 남는다.
 
 ```powershell
-$recheck = @('--review-git-copy', $copy, '--affirm-git-scope-complete',
-             '--affirm-external-writers-quiescent') + $related
-$plan = & $wom object-storage-offload $archive @scope @connection @recheck --verify-migration --dry-run --format json | ConvertFrom-Json
-if (-not $plan.plan_sha256) { throw '재심사 계획을 만들 수 없어 PC 사본을 보존합니다.' }
+if (-not $plan.plan_sha256) { throw '단건 검사 계획을 만들지 못했습니다. 검사 결과의 경로와 사유를 확인하세요.' }
 $verified = & $wom object-storage-offload $archive @scope @connection @recheck --verify-migration --approve --reviewed-by person:operator --expected-manifest-sha256 $plan.plan_sha256 --format json | ConvertFrom-Json
-$verified | Select-Object reviewed_copy, reviewed_object_id, selection_sha256
-$verified.migration_folder
+$verified | Select-Object reviewed_copy, reviewed_object_id
+$verified.migration_folder | Select-Object remote_verified_count, verified_count, verified_bytes, held_count
+if ($verified.migration_folder.verified_count -ne 1 -or -not $verified.selection_sha256) {
+  throw '이 파일은 정리 대상에 포함되지 않았습니다. PC 사본을 보존합니다.'
+}
 ```
 
-WOM은 빈 표식의 상태, 프로젝트 고정판이나 이 파일을 포함하는 실제 저장소의 근거, 관련 작업트리의 인덱스와 마지막 커밋을 확인한다. 검토한 상대 경로와 오브제 ID가 선택한 파일과 맞고, R2 일치 1개, 정리 가능 1개, 보류 0개와 선택값이 나올 때만 3단계로 진행한다. 단일 사본 재심사의 선택값은 현재 Windows 사용자 전용 영역에 보관한다. 승인 화면에서 같은 선택을 확인한다. 추적 중이거나 원격 내용이 다르거나 확인 중 상태가 바뀐 파일은 보존한다.
+파일과 확보할 용량을 확인한 뒤 아래 3단계에서 **이 PC 사본의 정리**를 별도로 승인한다. WOM은 삭제 직전에 Git 상태와 파일을 다시 확인한다. 검토 중 작업트리나 보호 상태가 달라지면 새 검사를 시작한다.
 
 ### 3. 검증된 사본만 정리한다
 

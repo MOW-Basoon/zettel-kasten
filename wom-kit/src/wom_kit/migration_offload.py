@@ -28,8 +28,9 @@ from .process_launch import noninteractive_creationflags
 
 
 class MigrationOffloadError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, *, git_report=None):
         self.code = code
+        self.git_report = git_report
         super().__init__(code)
 
 
@@ -286,7 +287,7 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
     source = activity._safe_path(folder).resolve()
     candidate = None
     if review_copy is not None:
-        if not only or not git_scope_complete or not writers_quiescent or not Path(review_copy).is_absolute():
+        if not only or not Path(review_copy).is_absolute():
             raise MigrationOffloadError("migration_git_review_scope_invalid")
         candidate = activity._safe_path(review_copy).resolve(strict=True)
         if not candidate.is_relative_to(source) or candidate == source:
@@ -400,21 +401,39 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
 
 
 def _review_held_copy(root, source, candidate, related, inventory):
+    from .migration_project_evidence import scope_report
     held = inventory["held"]
-    if len(held) != 1 or not held[0].get("remote_check_only") or held[0]["reason"] != "migration_git_inventory_unavailable":
+    if len(held) != 1 or not held[0].get("remote_check_only"):
+        report = scope_report()
+        report["gaps"].append({"path": candidate.relative_to(source).as_posix(),
+                               "reason": held[0]["reason"] if len(held) == 1 else "exact_migration_copy_unmatched"})
+        inventory["git_scope_review"] = report
         return
+    existing_hold = held[0]["reason"]
     try:
         if len(related) > 64 or any(not Path(p).is_absolute() for p in related):
             raise ValueError("migration_git_review_scope_invalid")
-        repos = tuple(sorted({activity._safe_path(p).resolve(strict=True) for p in related}))
+        repos = tuple(sorted({Path(p) for p in related}))
         observation = single_git.observe(root, source, candidate, repos)
     except (OSError, ValueError, RuntimeError) as error:
         reason = _single_hold_reason(error)
-        held[0]["reason"] = reason
-        inventory["git_protection"]["reason_code"] = reason
+        if existing_hold == "migration_git_inventory_unavailable":
+            held[0]["reason"] = reason
+        inventory["git_protection"] = {"state": "unavailable", "reason_code": held[0]["reason"]}
+        report = getattr(error, "report", None) or scope_report()
+        if not report["gaps"]:
+            report["gaps"].append({"path": candidate.relative_to(source).as_posix(), "reason": reason})
+        inventory["git_scope_review"] = report
+        return
+    if existing_hold != "migration_git_inventory_unavailable":
+        report = observation["evidence"]["report"]
+        report["decision"] = "held"
+        report["gaps"].append({"path": candidate.relative_to(source).as_posix(), "reason": existing_hold})
+        inventory["git_scope_review"] = report
         return
     selected = {key: val for key, val in held[0].items() if key not in {"reason", "remote_check_only"}}
-    inventory.update(single_copy_evidence=observation, matches=[selected], held=[],
+    inventory.update(single_copy_evidence=observation, git_scope_review=observation["evidence"]["report"],
+                     matches=[selected], held=[],
                      git_protection={"state": "independently_reviewed", "reason_code": "exact_copy_untracked"})
 
 
@@ -441,6 +460,8 @@ def local_preview(inventory):
 
 def _git_diagnostic(inventory):
     result = {"git_protection": inventory["git_protection"]} if "git_protection" in inventory else {}
+    if "git_scope_review" in inventory:
+        result["git_scope_review"] = inventory["git_scope_review"]
     if inventory.get("single_copy_evidence") and inventory["matches"]:
         item, = inventory["matches"]
         result["reviewed_copy"] = str(Path(item["path"]).relative_to(inventory["folder"]))
@@ -454,16 +475,13 @@ def _git_actions(inventory):
     if inventory["git_protection"]["state"] == "independently_reviewed":
         return ["Check the exact single-copy target and eligible bytes before approving cleanup."]
     if inventory.get("single_copy_requested"):
-        return ["Keep the copy. Ask the project or repository owner for the installed source pin, complete "
-                "worktree roster and readable HEAD/index evidence for the exact path before repeating review."]
+        return ["Keep the copy and examine the identified Git scope gaps before repeating this review."]
     return ["Keep the source files and Git metadata in place. Remote verification can proceed.",
             "To diagnose the deletion hold, use git -C <migration-folder> rev-parse --show-toplevel "
-            "and git --no-optional-locks -C <migration-folder> ls-files -- .; have the repository "
-            "owner confirm the enclosing worktrees and their indexes.",
+            "and git --no-optional-locks -C <migration-folder> ls-files -- .",
             "For one file beneath an empty project Git marker, use --only with --review-git-copy "
-            "<absolute-file>, list every additional related worktree with --related-git-worktree, "
-            "and confirm --affirm-git-scope-complete and --affirm-external-writers-quiescent "
-            "after the owner has established that scope and paused external writers."]
+            "<absolute-file>. WOM inspects current repositories and worktrees. Supply any additional "
+            "known worktrees with --related-git-worktree."]
 
 
 def _check_binding(root, provider, store_ref, remote_binding, transport):
@@ -567,6 +585,12 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
             except (OSError, ValueError, RuntimeError) as error:
                 reason = _single_hold_reason(error)
                 checked["git_protection"] = {"state": "unavailable", "reason_code": reason}
+                report = getattr(error, "report", None)
+                if report is None:
+                    report = {**checked["git_scope_review"], "decision": "held",
+                              "gaps": [{"path": Path(item["path"]).relative_to(scope["folder"]).as_posix(),
+                                        "reason": reason}]}
+                checked["git_scope_review"] = report
                 checked["held"].append({**item, "reason": reason,
                                         "remote_state": "verified_match"})
                 selected = checked["matches"] = []
@@ -707,7 +731,7 @@ def cleanup_selection(root, args, factory):
         try:
             single_git.revalidate(root.resolve(), Path(scope["folder"]), candidate, evidence)
         except (OSError, ValueError, RuntimeError) as error:
-            raise MigrationOffloadError(_single_hold_reason(error)) from None
+            raise MigrationOffloadError(_single_hold_reason(error), git_report=getattr(error, "report", None)) from None
         # Do not start a separate adoption decision for a changed file. A
         # signed completion or missing-after-intent is reconciled by the writer.
         if _existing_deletion_receipt(root, "", digest, candidate, external=True) is None:
