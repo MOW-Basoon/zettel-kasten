@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from . import activity_cleanup as activity
 from . import archive_services as services
 from . import project_runtime, release_origin
+from .version_policy import release_version_value
 
 
 UNAVAILABLE = "migration_git_review_evidence_unavailable"
@@ -60,15 +61,34 @@ def _environment_supported():
         _require(name == "safe.directory" or name.startswith(("credential.", "http.")))
 
 
-def _project_pin(project, mirror):
-    def read_pin(path):
-        safe = _safe_absolute(path)
-        _require(safe.is_file() and safe.stat().st_size <= 64)
-        return safe.read_text(encoding="utf-8").strip()
+class ProjectPinError(ValueError):
+    def __init__(self, path, reason):
+        super().__init__(reason)
+        self.path = path
 
-    tag = read_pin(mirror.parent / "installed-version.txt")
-    _require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:b[1-9][0-9]*)?", tag))
-    _require(tag == read_pin(mirror / "installed-version.txt"))
+
+def _project_pin(project, mirror):
+    pins = {}
+    for role, path in services.wom_kit_project_update_pin_locations(project, mirror):
+        observed = services.wom_kit_real_path_kind_observation(project, path)
+        if role != "project_pin" and observed["state"] == "passed" and observed["kind"] == "missing":
+            continue
+        if observed["state"] != "passed" or observed["kind"] != "file":
+            raise ProjectPinError(path, "installed_version_file_unavailable")
+        raw = services._wom_kit_read_bounded_real_bytes(
+            project, path, max_bytes=services.WOM_KIT_VERSION_PIN_MAX_BYTES)
+        if raw is None:
+            raise ProjectPinError(path, "installed_version_file_unreadable")
+        try:
+            value = release_version_value(raw.decode("utf-8-sig").strip(), include_prefix=True)
+        except UnicodeError:
+            value = None
+        if value is None:
+            raise ProjectPinError(path, "installed_version_file_invalid")
+        if role != "project_pin" and value != pins["project_pin"]:
+            raise ProjectPinError(path, "installed_version_file_conflicts_with_project_pin")
+        pins[role] = value
+    tag = pins["project_pin"]
     _, raw_origin = _git(mirror, "config", "--local", "--get-all", "remote.origin.url")
     origin = urlsplit(raw_origin.rstrip(b"\r\n").decode("ascii"))
     _require(origin.scheme == "https" and origin.netloc == "github.com" and not origin.query and not origin.fragment)
@@ -85,7 +105,8 @@ def _project_pin(project, mirror):
                                                 expected_supply_lock_sha256=hashlib.sha256(lock).hexdigest())
     _require(inspected.get("receipt_candidate_valid") and inspected.get("receipt_sha256"))
     _require(project_runtime.launcher_snapshot(project, tag[1:])["already_target"])
-    return {"tag": tag, "commit": commit, "runtime_receipt": inspected["receipt_sha256"]}
+    return {"tag": tag, "commit": commit, "runtime_receipt": inspected["receipt_sha256"],
+            "pin_roles": list(pins)}
 
 
 def _worktree_layout(root, protected_paths):
@@ -144,7 +165,7 @@ def _index_stamp(path):
 
 
 def scope_report():
-    return {"scope": "current_project_physical_copy", "decision": "held", "repositories": [], "gaps": [],
+    return {"scope": "current_project_physical_copy", "decision": "held", "repositories": [], "aliases": [], "gaps": [],
             "limits": ["unregistered_external_repositories", "offline_disks_and_historical_git_settings"]}
 
 
@@ -217,7 +238,9 @@ def _check_owner(root, index, candidate, row):
     return {"root": str(root), "head": head, "index": stamp}
 
 
-def project_evidence(project, archive, candidate, related_worktrees, *, initial_gaps=(), scan_project=True):
+def project_evidence(project, archive, candidate, related_worktrees, *, initial_gaps=(), scan_project=True,
+                     candidate_identity=None):
+    from .migration_git_aliases import AliasReview
     from .migration_git_discovery import discover
 
     report = scope_report()
@@ -247,8 +270,9 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
     if project == project.parent or project in (profile, *profile.parents):
         scan_project = False
         gap(project, "project_boundary_too_broad")
+    aliases = AliasReview(project, candidate, candidate_identity)
     if scan_project:
-        roots, admins, discovered_gaps = discover(project, archive, candidate, related_worktrees)
+        roots, admins, discovered_gaps = discover(project, archive, candidate, related_worktrees, aliases=aliases)
     else:
         # Without an identified project boundary, inspect supplied and exact
         # enclosing worktrees only. No recursive search or eligibility here.
@@ -273,6 +297,8 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
         if _present(mirror.parent):
             roots.add(mirror)
             pin = _project_pin(project, mirror)
+    except ProjectPinError as error:
+        gap(error.path, str(error))
     except (OSError, ValueError, RuntimeError):
         gap(mirror, "installed_project_pin_unverified")
     report["project_pin"] = "verified" if pin else "unverified"
@@ -327,11 +353,12 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
         gap(admin, "unresolved_git_administration")
     if not pin and not any(candidate.is_relative_to(owner) for owner in owners):
         gap(project, "installed_pin_or_covering_worktree_required")
+    aliases.report(report)
     if gaps:
         gaps.sort(key=lambda item: (item["path"], item["reason"]))
         reason = "migration_git_review_tracked" if tracked else (
             "migration_git_review_administration" if administration else UNAVAILABLE)
         raise ScopeReviewError(reason, report)
     report["decision"] = "eligible"
-    return {"project_pin": pin, "worktree_count": len(owners), "report": report,
+    return {"project_pin": pin, "worktree_count": len(owners), "report": report, "aliases_sha256": aliases.digest(),
             "worktrees_sha256": activity.digest([owners[root] for root in sorted(owners)])}

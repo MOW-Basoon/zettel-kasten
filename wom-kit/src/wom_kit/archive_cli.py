@@ -19361,6 +19361,13 @@ def _print_storage_capacity_cost(result):
 
 def _print_migration_git_scope(report, stream=None):
     print(f"Git review of this physical copy: {report['decision']}", file=stream)
+    for alias in report.get("aliases", []):
+        path = json.dumps(alias["path"], ensure_ascii=False)
+        target = json.dumps(alias["target"], ensure_ascii=False)
+        print(f"Alias {path} -> {target}: {alias['kind']}, {alias['relation']}, {alias['status']}", file=stream)
+        if alias.get("next_check"):
+            problem = json.dumps(alias.get("problem_path", alias["path"]), ensure_ascii=False)
+            print(f"  {problem} {alias['reason']}: {alias['next_check']}", file=stream)
     for repository in report["repositories"]:
         print("Repository: " + json.dumps(repository["path"], ensure_ascii=False), file=stream)
         for worktree in repository["worktrees"]:

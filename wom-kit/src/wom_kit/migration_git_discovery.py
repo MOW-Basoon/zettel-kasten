@@ -36,8 +36,9 @@ def _local_directory(path):
     return path
 
 
-def _project_markers(project, roots, admins, gaps):
+def _project_markers(project, roots, admins, gaps, aliases):
     from .migration_offload import _git_admin_directory
+    from .migration_git_aliases import _ambiguous_name, _entry_role
 
     pending = [project]
     visited = set()
@@ -63,6 +64,9 @@ def _project_markers(project, roots, admins, gaps):
                 return
             visited.add(before[:2])
             children = []
+            links = set()
+            roles = set()
+            names = set()
             signatures = set()
             with os.scandir(directory) as listing:
                 for entry in listing:
@@ -72,12 +76,22 @@ def _project_markers(project, roots, admins, gaps):
                         return
                     name = os.path.normcase(entry.name)
                     path = directory / entry.name
+                    if _ambiguous_name(names, entry.name):
+                        gaps.add((path, "alias_ambiguous_path_case"))
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        gaps.add((path, "project_entry_unreadable"))
+                        continue
+                    if role := _entry_role(entry.name, info):
+                        roles.add((entry.name, role))
                     if len(gaps) >= _MAX_GAPS:
                         gaps.add((directory, "project_gap_limit"))
                         return
                     if name == ".git":
                         if directory != project:
-                            if _linked(entry.stat(follow_symlinks=False)):
+                            if _linked(info):
                                 gaps.add((path, "linked_git_marker"))
                             else:
                                 roots.add(directory)
@@ -85,24 +99,25 @@ def _project_markers(project, roots, admins, gaps):
                     if name in {"head", "HEAD", "objects", "commondir"}:
                         signatures.add(name)
                     try:
-                        info = entry.stat(follow_symlinks=False)
                         if _linked(info):
-                            if os.name == "nt":
-                                could_be_directory = bool(getattr(info, "st_file_attributes", 0) & 16)
-                            else:
-                                could_be_directory = not stat.S_ISREG(entry.stat().st_mode)
-                            if could_be_directory:
-                                gaps.add((path, "linked_directory_not_scanned"))
+                            if not aliases.queue_link(links, path):
+                                gaps.add((directory, "alias_count_or_hop_limit"))
                         elif stat.S_ISDIR(info.st_mode):
                             children.append(path)
+                        elif (stat.S_ISREG(info.st_mode) and aliases.candidate_identity
+                              and aliases.candidate_identity.get("link_count", 1) > 1):
+                            if aliases.file_alias(path, info):
+                                gaps.add((path, "alias_points_to_copy"))
                     except OSError:
                         gaps.add((path, "project_entry_unreadable"))
-            if before != _directory_stamp(directory):
+            if not aliases.remember_directory(directory, before, roles):
                 gaps.add((directory, "directory_changed_during_scan"))
                 continue
             if signatures and _git_admin_directory(directory):
                 admins.add(directory)
                 continue
+            for link in sorted(links):
+                aliases.inspect(link, roots, admins, gaps)
             pending.extend(sorted(children, reverse=True))
         except (OSError, ValueError):
             gaps.add((directory, "project_directory_unreadable"))
@@ -181,8 +196,11 @@ def _inspect_registrations(project, roots, admins, gaps):
                 gaps.add((path, "git_registered_path_unavailable"))
 
 
-def discover(project, archive, candidate, supplied):
+def discover(project, archive, candidate, supplied, *, aliases=None):
     """Return worktree roots, separate administration directories, and concrete gaps."""
+    from .migration_git_aliases import AliasReview
+    if aliases is None:
+        aliases = AliasReview(project, candidate)
     roots = set()
     admins = set()
     gaps = set()
@@ -200,7 +218,7 @@ def discover(project, archive, candidate, supplied):
             gaps.add((ancestor, "ancestor_git_marker_unreadable"))
         else:
             roots.add(ancestor)
-    _project_markers(project, roots, admins, gaps)
+    _project_markers(project, roots, admins, gaps, aliases)
     if len(roots) > _MAX_CONFIG_ROOTS:
         roots = set(sorted(roots)[:_MAX_CONFIG_ROOTS])
         gaps.add((project, "git_registration_limit"))

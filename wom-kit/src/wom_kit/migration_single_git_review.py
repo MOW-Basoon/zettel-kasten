@@ -6,7 +6,7 @@ from pathlib import Path
 from . import activity_cleanup as activity
 
 
-def observe(archive, source, candidate, repositories):
+def observe(archive, source, candidate, repositories, *, candidate_identity=None):
     from .migration_offload import _git_admin_directory
     from .migration_project_evidence import ScopeReviewError, UNAVAILABLE, path_label, project_evidence, scope_report
 
@@ -55,7 +55,8 @@ def observe(archive, source, candidate, repositories):
         report["gaps"] = [{"path": path_label(common, path), "reason": code} for path, code in gaps]
         raise ScopeReviewError(UNAVAILABLE, report)
     project, marker_info = empty[0]
-    evidence = project_evidence(project, archive, candidate, repositories, initial_gaps=gaps)
+    evidence = project_evidence(project, archive, candidate, repositories, initial_gaps=gaps,
+                                candidate_identity=candidate_identity)
     marker = project / ".git"
     try:
         current = {"identity": activity._directory_state(marker), "mtime_ns": marker.lstat().st_mtime_ns}
@@ -70,6 +71,7 @@ def observe(archive, source, candidate, repositories):
     return {"project": str(project), "project_identity": activity._directory_state(project),
             "archive_identity": activity._directory_state(archive),
             "marker": marker_info, "evidence": evidence, "candidate": str(candidate),
+            "candidate_identity": candidate_identity,
             "related_worktrees": [str(item) for item in repositories]}
 
 
@@ -77,7 +79,8 @@ def revalidate(archive, source, candidate, recorded):
     from .migration_project_evidence import ScopeReviewError
     if str(candidate) != recorded.get("candidate"):
         raise ValueError("migration_git_review_evidence_unavailable")
-    observed = observe(archive, source, candidate, tuple(Path(p) for p in recorded["related_worktrees"]))
+    observed = observe(archive, source, candidate, tuple(Path(p) for p in recorded["related_worktrees"]),
+                       candidate_identity=recorded.get("candidate_identity"))
     if observed != recorded:
         report = observed["evidence"]["report"]
         report["decision"] = "held"

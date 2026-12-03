@@ -262,7 +262,7 @@ class MigrationOffloadTests(unittest.TestCase):
             flags.extend(["--related-git-worktree", str(worktree)])
         return flags
 
-    def pinned_project(self, project, *, version="0.4.70"):
+    def pinned_project(self, project, *, version="0.4.70", mirror_pin=True):
         from wom_kit import project_runtime
 
         mirror = project / ".zettel-kasten/source"
@@ -271,7 +271,8 @@ class MigrationOffloadTests(unittest.TestCase):
         self.git(mirror, "config", "core.autocrlf", "false")
         self.git(mirror, "remote", "add", "origin", "https://github.com/mow-coding/zettel-kasten.git")
         pin = f"v{version}\n"
-        (mirror / "installed-version.txt").write_text(pin, encoding="utf-8")
+        if mirror_pin:
+            (mirror / "installed-version.txt").write_text(pin, encoding="utf-8")
         (mirror.parent / "installed-version.txt").write_text(pin, encoding="utf-8")
         lock_name = f"project-runtime-supply-lock-v{version}.json"
         (mirror / "wom-kit").mkdir()

@@ -244,6 +244,8 @@ def protect_local_references(root, inventory):
                 reason = "local_alternate_streams" if streams else None
         if reason:
             held.append({**item, "reason": reason})
+        elif item["state"].get("link_count", 1) != 1:
+            held.append({**item, "reason": "migration_copy_has_multiple_file_links", "remote_check_only": True})
         elif tracked is None or path in tracked or any(p in tracked for p in path.parents) or nested == "git":
             git_reason = "migration_git_inventory_unavailable" if tracked is None else "protected_project_directory"
             held.append({**item, "reason": git_reason, "remote_check_only": True})
@@ -358,7 +360,7 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
             held.append({"path": str(path), "reason": "protected_file", "size": entry["size"]})
             continue
         try:
-            state = activity.file_state(path)
+            state = activity.file_state(path, allow_link_group=candidate is not None)
         except (activity.ActivityCleanupError, OSError):
             held.append({"path": str(path), "reason": "local_identity_unavailable", "size": entry["size"]})
             continue
@@ -414,7 +416,11 @@ def _review_held_copy(root, source, candidate, related, inventory):
         if len(related) > 64 or any(not Path(p).is_absolute() for p in related):
             raise ValueError("migration_git_review_scope_invalid")
         repos = tuple(sorted({Path(p) for p in related}))
-        observation = single_git.observe(root, source, candidate, repos)
+        candidate_state = held[0]["state"]
+        identity = {**candidate_state["identity"], "size": candidate_state["size"],
+                    "link_count": candidate_state.get("link_count", 1)}
+        observation = single_git.observe(root, source, candidate, repos,
+                                         candidate_identity=identity)
     except (OSError, ValueError, RuntimeError) as error:
         reason = _single_hold_reason(error)
         if existing_hold == "migration_git_inventory_unavailable":

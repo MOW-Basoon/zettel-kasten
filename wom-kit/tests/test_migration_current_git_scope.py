@@ -10,14 +10,17 @@ import test_migration_offload as migration
 from wom_kit import archive_services as services, project_runtime
 
 
-class CurrentGitScopeTests(unittest.TestCase):
+class CurrentGitProjectFixture(unittest.TestCase):
+    version = "0.4.71"
+    mirror_pin = True
+
     def setUp(self):
         self.fixture = migration.MigrationOffloadTests()
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
         _, self.marker, self.copy, self.oid = self.fixture.owner_review_fixture(with_outer_repository=False)
         self.project = self.marker.parent
-        mirror, _ = self.fixture.pinned_project(self.project, version="0.4.71")
+        mirror, _ = self.fixture.pinned_project(self.project, version=self.version, mirror_pin=self.mirror_pin)
         self.roots = [mirror]
         for root in (self.project / "notes", self.project / "tools/importer"):
             root.mkdir(parents=True)
@@ -61,6 +64,8 @@ class CurrentGitScopeTests(unittest.TestCase):
         self.assertEqual(self.copy.read_bytes(), b"declared original")
         self.assertEqual(list(self.marker.iterdir()), [])
 
+
+class CurrentGitScopeTests(CurrentGitProjectFixture):
     def test_reports_three_current_repositories_without_asking_about_history_or_writing(self):
         flags, store = self.fixture.verification_transport(declared_matches=True)
         project_before = self.snapshot(self.project)
