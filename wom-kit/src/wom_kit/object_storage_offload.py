@@ -721,9 +721,10 @@ def _build_plan(
         sources = restore_binding.provenance_sources(group)
         restored_copy_binding = None
         ledger = restore_binding.ledger_row(group)
-        if selected_only == object_id and ledger is not None:
-            restored_copy_binding = restore_binding.read(root, ledger, object_id=object_id, size=size_bytes,
-                provider=normalized_provider, store=normalized_store, remote_key=remote_key)
+        if selected_only == object_id and restore_binding.LEDGER_SOURCE in sources:
+            if ledger is not None:
+                restored_copy_binding = restore_binding.read(root, ledger, object_id=object_id, size=size_bytes,
+                    provider=normalized_provider, store=normalized_store, remote_key=remote_key)
             if not restored_copy_binding:
                 counts["restored_copy_binding_unavailable_count"] += 1
         if (not sources or not sources <= OFFLOADABLE_PROVENANCE_SOURCES) and not restored_copy_binding:

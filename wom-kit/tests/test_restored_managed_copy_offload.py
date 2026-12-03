@@ -1,4 +1,5 @@
 """Restore-origin identity and the ordinary, explicitly scoped offload path."""
+import hashlib
 import json
 import os
 import tempfile
@@ -26,10 +27,18 @@ class RestoredManagedCopyTests(unittest.TestCase):
         self.data = b"ledger source bytes"
         remote = restores._remote(self.data)
         self.key = remote["remote_key"]
-        self.row = restores._row(self.data, locations=[remote])
-        self.row["provenance"]["source"] = binding.LEDGER_SOURCE
+        self.row = services.prehashed_objet_manifest_record(
+            {"sha256": hashlib.sha256(self.data).hexdigest(), "size_bytes": len(self.data)},
+            archive_id=services.read_archive_id(self.root), store_kind="generic_content_addressed_store",
+            store_ref="storage:test:historical", reviewed_by="person:test", registered_at="2026-01-01T00:00:00Z",
+            ledger_sha256=None, sha256_field="sha256", size_field="bytes", mime_field="mime")
+        self.row["locations"].append(services.object_storage_upload_evidence_location(
+            digest=self.row["sha256"], provider_kind=restores.PROVIDER, store_ref="storage:test:historical",
+            receipt_path="receipts/providers/object-storage-upload-evidence/historical.json",
+            registered_at="2026-01-02T00:00:00Z", remote_key=self.key))
+        self.row["locations"].append(remote)
         self.oid = self.row["object_id"]
-        self.dest = self.root / self.row["logical_key"]
+        self.dest = restores._dest(self.root, self.data)
         restores._write_rows(self.root, [self.row])
         key = patch.object(broker, "_production_key_provider", return_value=approval_tests._KeyProvider())
         key.start()
@@ -50,11 +59,30 @@ class RestoredManagedCopyTests(unittest.TestCase):
 
     def test_restore_writes_private_identity_and_warns_before_creation(self):
         plan, result = self.restore()
+        active_row = restores._rows_after(self.root)[self.oid]
+        self.assertNotEqual(active_row["logical_key"], self.dest.relative_to(self.root).as_posix())
+        self.assertEqual(active_row["logical_key"], self.row["logical_key"])
+        self.assertEqual(active_row["locations"][-1]["path"], self.dest.relative_to(self.root).as_posix())
         self.assertIn("v0.4.73", " ".join(plan.public_document()["next_safe_actions"]))
         self.assertEqual(result["managed_copy_binding_recorded_count"], 1, result)
         self.assertEqual(self.plan().counts["restored_managed_copy_count"], 1)
         self.assertEqual(self.plan(single=False).specs, ())
         self.assertEqual(self.dest.read_bytes(), self.data)
+
+    def test_changed_ledger_locator_or_redirected_local_location_cannot_identify_restored_copy(self):
+        self.restore()
+        original = restores._rows_after(self.root)[self.oid]
+        canonical = self.dest.relative_to(self.root).as_posix()
+        for field in ("source", "local"):
+            with self.subTest(field=field):
+                row = json.loads(json.dumps(original))
+                if field == "source":
+                    row["logical_key"] = canonical
+                else:
+                    row["locations"][-1]["path"] = row["logical_key"]
+                restores._write_rows(self.root, [row])
+                self.assertEqual(self.plan().specs, ())
+                self.assertEqual(self.dest.read_bytes(), self.data)
 
     def test_legacy_restore_receipt_alone_keeps_file_with_guidance(self):
         plan, _ = self.restore()
@@ -134,6 +162,17 @@ class RestoredManagedCopyTests(unittest.TestCase):
         self.assertEqual(preview["managed_copy_cleanup_protected_count"], 1)
         self.assertIn("Plan to keep their local bytes", " ".join(preview["next_safe_actions"]))
         self.assertFalse(self.dest.exists())
+
+    def test_unrecognized_ledger_shape_warns_before_restore_and_leaves_no_cleanup_authority(self):
+        self.row["provenance"]["store_kind"] = "unknown-legacy-store"
+        restores._write_rows(self.root, [self.row])
+        plan, result = self.restore()
+        self.assertEqual(plan.public_document()["managed_copy_cleanup_protected_count"], 1)
+        self.assertEqual(result["managed_copy_binding_recorded_count"], 0)
+        self.assertEqual(result["managed_copy_binding_unavailable_count"], 1)
+        self.assertEqual(self.plan().counts["restored_copy_binding_unavailable_count"], 1)
+        self.assertEqual(self.plan().specs, ())
+        self.assertEqual(self.dest.read_bytes(), self.data)
 
     def test_unavailable_private_storage_is_reported_before_restore_and_keeps_copy_afterwards(self):
         (self.root / ".gitignore").unlink()
@@ -218,7 +257,9 @@ class RestoredManagedCopyTests(unittest.TestCase):
         self.assertEqual(receipt.read_bytes(), retained_receipt)
         after = restores._rows_after(self.root)[self.oid]
         self.assertEqual(after["provenance"], self.row["provenance"])
-        self.assertEqual(after["locations"][0], self.row["locations"][0])
+        self.assertEqual(after["logical_key"], self.row["logical_key"])
+        self.assertEqual([location for location in after["locations"] if location["provider"] != "local"],
+                         self.row["locations"])
         self.assertTrue(self.restore()[1]["ok"])
         self.assertEqual(len(self.plan().specs), 1)
 

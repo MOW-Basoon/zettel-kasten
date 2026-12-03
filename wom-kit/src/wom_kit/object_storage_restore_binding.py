@@ -27,8 +27,15 @@ def provenance_sources(group):
 
 def ledger_row(group):
     if len(group) == 1 and isinstance(group[0].get("provenance"), dict):
-        if group[0]["provenance"].get("source") == LEDGER_SOURCE:
-            return group[0]
+        row = group[0]
+        provenance = row["provenance"]
+        store_kind = provenance.get("store_kind")
+        digest = str(row.get("object_id", "")).removeprefix("sha256:")
+        if (provenance.get("source") == LEDGER_SOURCE and isinstance(store_kind, str)
+                and store_kind in services.PREHASHED_OBJET_LEDGER_STORE_KINDS
+                and re.fullmatch("[a-f0-9]{64}", digest)
+                and row.get("logical_key") == f"objects/external/prehashed/{store_kind}/{digest[:2]}/{digest}"):
+            return row
     return None
 
 
@@ -59,6 +66,7 @@ def _document(root, receipt_relative, receipt, row, identity):
     return {"schema_version": "wom-kit/restored-managed-copy/v0.1",
             "archive_identity": cleanup._archive_identity(root),
             "object_id": receipt["object_id"], "managed_path": restore._logical_key(receipt["object_id"]),
+            "source_logical_key_sha256": restore._sha(row["logical_key"]),
             "receipt_relative": receipt_relative, "receipt_sha256": restore._sha(receipt),
             "provenance_sha256": restore._sha(row["provenance"]), "physical_identity": identity}
 
@@ -113,7 +121,9 @@ def read(root, row, *, object_id, size, provider, store, remote_key, expected_id
     try:
         local = [item for item in restore._locations(row) if item.get("provider") == "local"]
         logical_key = restore._logical_key(object_id)
-        if (row.get("logical_key") != logical_key or len(local) != 1 or local[0].get("path") != logical_key
+        # A ledger's logical key identifies the external source. Only the active
+        # local location below identifies the managed file produced by restore.
+        if (len(local) != 1 or local[0].get("path") != logical_key
                 or local[0].get("availability") != "available"):
             return None
         relative = local[0].get("restore_receipt_ref")

@@ -755,7 +755,7 @@ def _build_plan(
             if mode == MODE_RESTORE:
                 sources = binding.provenance_sources(group)
                 ledger_candidate = binding.ledger_row(group) is not None
-                if ledger_candidate:
+                if binding.LEDGER_SOURCE in sources:
                     counts["ledger_managed_copy_count"] += 1
                 if destination == "present_verified" and local_state == "available":
                     counts["already_present_count"] += 1
@@ -1529,8 +1529,10 @@ class _Writer:
         self.ledger_candidates = {}
         if plan.mode == MODE_RESTORE and plan.counts.get("ledger_managed_copy_count"):
             _, groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
-            self.ledger_candidates = {spec.object_id: row for spec in plan.specs
-                if (row := binding.ledger_row(groups.get(spec.object_id, ()))) is not None}
+            for spec in plan.specs:
+                group = groups.get(spec.object_id, ())
+                if binding.LEDGER_SOURCE in binding.provenance_sources(group):
+                    self.ledger_candidates[spec.object_id] = binding.ledger_row(group)
 
     def write_field(self, *, target_kind: str, target_ref: str, field_ref: str, value: bytes | None, heartbeat: Callable[[], None]) -> None:
         if target_kind == "object_storage_restore_receipt":
@@ -1563,7 +1565,7 @@ class _Writer:
                 remote_state=remote_state,
                 review_reason=review_reason,
             )
-            if ledger is not None and restore_status == STATUS_BYTES_RESTORED:
+            if spec.object_id in self.ledger_candidates and restore_status == STATUS_BYTES_RESTORED:
                 if captured and binding.record(self.plan.archive_root, spec, receipt, ledger, captured[0]):
                     self.bound_restores += 1
                 else:
