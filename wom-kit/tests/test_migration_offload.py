@@ -24,6 +24,15 @@ class MigrationOffloadTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         parent = Path(temp.name)
+        self.git_home = parent / "git-config-home"
+        self.git_home.mkdir()
+        for name, value in (("HOME", str(self.git_home)), ("XDG_CONFIG_HOME", str(self.git_home))):
+            previous = os.environ.get(name)
+            if previous is None:
+                self.addCleanup(os.environ.pop, name, None)
+            else:
+                self.addCleanup(os.environ.__setitem__, name, previous)
+            os.environ[name] = value
         self.root = adoption_tests.ObjectStorageFormalAdoptionPlanTests()._root(parent)
         (self.root / ".gitignore").write_text("/profiles/local/\n", encoding="utf-8")
         self.source = parent / "migration"
@@ -67,15 +76,16 @@ class MigrationOffloadTests(unittest.TestCase):
     def _write(path, rows):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
-    def run_command(self, *mode, only=None):
+    def run_command(self, *mode, only=None, output_format="json"):
         output = io.StringIO()
         selection = ["--all-sessions"] if only is None else ["--only", only]
         with redirect_stdout(output):
             code = archive_cli.main(["object-storage-offload", str(self.root), *selection,
                 "--store-ref", self.old_ref, "--registered-store-ref", self.store_ref,
                 "--migration-root", str(self.source), "--migration-ledger", str(self.ledger),
-                "--migration-key-map", str(self.mapping), *mode, "--format", "json"])
-        return code, json.loads(output.getvalue())
+                "--migration-key-map", str(self.mapping), *mode, "--format", output_format])
+        result = output.getvalue()
+        return code, json.loads(result) if output_format == "json" else result
 
     def test_local_match_reports_external_and_managed_bytes_separately(self):
         code, result = self.run_command("--dry-run")
@@ -252,10 +262,9 @@ class MigrationOffloadTests(unittest.TestCase):
             flags.extend(["--related-git-worktree", str(worktree)])
         return flags
 
-    def pinned_project(self, project):
+    def pinned_project(self, project, *, version="0.4.70"):
         from wom_kit import project_runtime
 
-        version = "0.4.70"
         mirror = project / ".zettel-kasten/source"
         mirror.mkdir(parents=True)
         self.git(mirror, "init", "-q")
@@ -550,12 +559,17 @@ class MigrationOffloadTests(unittest.TestCase):
         self.assertEqual(copy.read_bytes(), b"declared original")
         self.assertEqual(outside.read_bytes(), b"declared original")
 
-    def test_owner_review_requires_both_scope_and_quiescence_confirmations(self):
+    def test_read_only_owner_review_accepts_each_legacy_confirmation_independently(self):
         owner, _, copy, oid = self.owner_review_fixture()
         options = self.owner_review_options(copy, owner)
         for flag in ("--affirm-git-scope-complete", "--affirm-external-writers-quiescent"):
             with self.subTest(omitted=flag):
-                self.assert_owner_review_held(copy, oid, [option for option in options if option != flag])
+                code, result = self.run_command(
+                    "--dry-run", *[option for option in options if option != flag], only=oid)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["git_scope_review"]["decision"], "eligible")
+                self.assertFalse(result.get("selection_sha256"))
+                self.assertEqual(copy.read_bytes(), b"declared original")
 
     def test_marker_change_invalidates_preview_digest_before_remote_read(self):
         owner, marker, copy, oid = self.owner_review_fixture()

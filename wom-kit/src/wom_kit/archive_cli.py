@@ -19124,8 +19124,9 @@ def print_object_storage_restore_result(result: dict[str, Any], output_format: s
         print(f"Next: {action}")
 
 
-def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str, *, effects_state=None, cause=None) -> int:
-    return _exact_human_approval_cli_error(
+def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str, *, effects_state=None, cause=None,
+                                     git_report=None):
+    result = _exact_human_approval_cli_error(
         args,
         lifecycle_action="object_storage_bytes_offload",
         reason_code=reason_code,
@@ -19138,13 +19139,14 @@ def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str
             if reason_code == "object_storage_offload_setup_evidence_missing" else
             ["Repeat --verify-migration from the original folder and compare the new held counts before approving."]
             if reason_code.startswith("migration_adoption_") else
-            ["Ask the project owner which Git repositories and linked worktrees may cover this file, "
-             "including separate Git directories and indexes. Keep the copy while that scope is unknown.",
-             "After writers are stopped and the owner confirms the full scope, use --only with --review-git-copy "
-             "and --related-git-worktree for each additional repository, then preview again."]
+            ["Use --only with --review-git-copy to inspect the current project, registered Git worktrees, "
+             "tracking results and any scope gaps. Add known extra worktrees with --related-git-worktree."]
             if reason_code.startswith("migration_git_review_") else None
         ),
     )
+    if git_report is not None and isinstance(result, dict):
+        result["git_scope_review"] = git_report
+    return result
 
 
 def command_object_storage_offload(args: argparse.Namespace) -> int:
@@ -19173,7 +19175,7 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
     complete = getattr(args, "affirm_git_scope_complete", False)
     quiescent = getattr(args, "affirm_external_writers_quiescent", False)
     if any((review_copy, related, complete, quiescent)) and not (
-        review_copy and args.only and all(migration_inputs) and complete and quiescent
+        review_copy and args.only and all(migration_inputs)
     ):
         return _object_storage_offload_cli_error(args, "migration_git_review_scope_incomplete")
     ledger_fields = [getattr(args, field, None) for field in ("migration_sha256_field", "migration_size_field")]
@@ -19195,7 +19197,8 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
                 object_storage_offload.ObjectStorageOffloadError, object_storage_adoption.ObjectStorageAdoptionError,
                 object_storage_restore.ObjectStorageRestoreError, object_storage_preservation.ObjectStoragePreservationError) as error:
             return _object_storage_offload_cli_error(args, getattr(error, "code", "migration_cleanup_failed"),
-                effects_state="unknown" if args.approve else "none",
+                effects_state="unknown" if args.approve and not getattr(error, "git_report", None) else "none",
+                git_report=getattr(error, "git_report", None),
                 cause={"cause_code": error.cause_code, "cause_stage": error.cause_stage}
                 if isinstance(error, ExactHumanApprovalWorkflowError) and error.cause_code else None)
     if any(migration_inputs) or verify_migration:
@@ -19356,6 +19359,18 @@ def _print_storage_capacity_cost(result):
         print("Next: preview object-storage-offload using this exact private list; uploading did not delete local files.")
 
 
+def _print_migration_git_scope(report, stream=None):
+    print(f"Git review of this physical copy: {report['decision']}", file=stream)
+    for repository in report["repositories"]:
+        print("Repository: " + json.dumps(repository["path"], ensure_ascii=False), file=stream)
+        for worktree in repository["worktrees"]:
+            path = json.dumps(worktree["path"], ensure_ascii=False)
+            print(f"  Worktree {path}: {worktree['path_relation']}, index={worktree['index']}, HEAD={worktree['head']}", file=stream)
+    for gap in report["gaps"]:
+        print("Git review gap: " + json.dumps(gap["path"], ensure_ascii=False) + " " + gap["reason"], file=stream)
+    print("Outside the current Git review: " + ", ".join(report["limits"]), file=stream)
+
+
 def print_object_storage_offload_result(result: dict[str, Any], output_format: str) -> None:
     if output_format == "json":
         print_json(result)
@@ -19363,6 +19378,8 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
     if result.get("reviewed_copy"):
         print(f"Selected file in the migration folder: {result['reviewed_copy']}")
         print(f"Selected object ID: {result.get('reviewed_object_id')}")
+    if report := result.get("git_scope_review"):
+        _print_migration_git_scope(report)
     if result.get("state") == "local_inventory_matched":
         folder = result["migration_folder"]
         managed = result["managed_folder"]
@@ -36297,6 +36314,8 @@ def _run_storage_command(args, execute, printer):
     elif result.get("schema") == "wom-kit/cli-error/v0.1":
         for code in result.get("reason_codes", []):
             print(f"Blocked: {code}", file=sys.stderr)
+        if report := result.get("git_scope_review"):
+            _print_migration_git_scope(report, stream=sys.stderr)
         if result.get("cause_code"):
             print(f"Cause: {result['cause_code']} (stage {result.get('cause_stage') or 'unknown'})", file=sys.stderr)
         if result.get("operation_ref"):
@@ -42967,9 +42986,9 @@ def build_parser() -> argparse.ArgumentParser:
     object_storage_offload_parser.add_argument("--related-git-worktree", action="append", metavar="ABSOLUTE_ROOT",
         help="Additional repository worktree root identified by its owner. Repeat for independent repositories.")
     object_storage_offload_parser.add_argument("--affirm-git-scope-complete", action="store_true",
-        help="Confirm with the owner that all Git repositories which could track this file are accounted for.")
+        help="Accepted for compatibility; WOM verifies the current Git scope independently.")
     object_storage_offload_parser.add_argument("--affirm-external-writers-quiescent", action="store_true",
-        help="Confirm other sessions and Git writers will stay stopped during verification and approved removal.")
+        help="Optional compatibility flag. Approval rechecks current Git and file state before removal.")
     object_storage_offload_parser.add_argument("--registered-store-ref", help="Current registered account_ref paired with the historical --store-ref.")
     object_storage_offload_parser.add_argument("--verify-migration", action="store_true",
         help="Verify R2 contents, including copies held because Git tracking is unknown. "

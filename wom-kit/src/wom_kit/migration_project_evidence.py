@@ -33,7 +33,7 @@ def _git(root, *args, allowed=(0,), limit=1024 * 1024):
 
 def _safe_absolute(path):
     path = Path(path)
-    _require(path.is_absolute() and ".." not in path.parts)
+    _require(path.is_absolute() and ".." not in path.parts and not path.drive.startswith("\\\\"))
     return activity._safe_path(path).resolve(strict=True)
 
 
@@ -116,15 +116,22 @@ def _registered_roots(root):
     _, raw = _git(root, "worktree", "list", "--porcelain", "-z")
     _require(raw.endswith(b"\0\0"))
     roots = set()
+    gaps = []
     for record in raw[:-2].split(b"\0\0"):
         fields = record.split(b"\0")
-        _require(fields[0].startswith(b"worktree ") and b"bare" not in fields
-                 and not any(field.startswith(b"prunable") for field in fields))
-        path = _safe_absolute(os.fsdecode(fields[0][9:]))
-        _require(path.is_dir() and path not in roots)
+        _require(fields[0].startswith(b"worktree "))
+        path = Path(os.fsdecode(fields[0][9:]))
+        try:
+            _require(b"bare" not in fields and not any(field.startswith(b"prunable") for field in fields))
+            path = _safe_absolute(path)
+            _require(path.is_dir() and path not in roots)
+        except (ValueError, OSError, RuntimeError):
+            gaps.append((path, "registered_worktree_unavailable"))
+            continue
         roots.add(path)
-    _require(root in roots)
-    return roots
+    if root not in roots:
+        gaps.append((root, "worktree_registration_mismatch"))
+    return roots, sorted(gaps)
 
 
 def _index_stamp(path):
@@ -136,72 +143,195 @@ def _index_stamp(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _check_owner(root, index, candidate):
-    rc, head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
+def scope_report():
+    return {"scope": "current_project_physical_copy", "decision": "held", "repositories": [], "gaps": [],
+            "limits": ["unregistered_external_repositories", "offline_disks_and_historical_git_settings"]}
+
+
+class ScopeReviewError(ValueError):
+    def __init__(self, code, report):
+        super().__init__(code)
+        self.report = report
+
+
+def path_label(project, path):
+    path = Path(path)
+    if path.is_relative_to(project):
+        return path.relative_to(project).as_posix()
+    try:
+        return Path(os.path.relpath(path, project)).as_posix()
+    except ValueError:
+        # No project-relative pathname exists across Windows drive boundaries.
+        return path.as_posix()
+
+
+def _head_covers(root, commit, relative):
+    """Inspect only the trees on this physical path, including ancestor gitlinks."""
+    tree = commit
+    for index, part in enumerate(relative.parts):
+        _, raw = _git(root, "ls-tree", "-z", tree, limit=16 * 1024 * 1024)
+        matching = []
+        for entry in raw.split(b"\0"):
+            if entry:
+                header, name = entry.split(b"\t", 1)
+                if os.path.normcase(os.fsdecode(name)) == os.path.normcase(part):
+                    matching.append(header.split())
+        if not matching:
+            return False
+        _require(len(matching) == 1 and len(matching[0]) == 3)
+        _, kind, oid = matching[0]
+        if kind != b"tree" or index + 1 == len(relative.parts):
+            return True
+        tree = oid.decode("ascii")
+    return True
+
+
+def _check_owner(root, index, candidate, row):
+    rc, raw = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
+    head = raw.strip().decode("ascii")
     if rc:
         _, branch = _git(root, "symbolic-ref", "-q", "HEAD")
         ref = branch.strip().decode("utf-8")
         _require(ref.startswith("refs/heads/"))
         _git(root, "show-ref", "--verify", "--quiet", ref, allowed=(1,))
+    else:
+        _git(root, "cat-file", "-e", "HEAD^{tree}")
     stamp = _index_stamp(index)
     _require(rc or stamp is not None)
     if candidate.is_relative_to(root):
         relative = candidate.relative_to(root)
         _require(relative.parts)
-        # Include gitlinks and tracked ancestor entries as well as staged removals.
-        pathspec = ":(icase,literal)" + relative.parts[0]
-        tree = [] if rc else ["--with-tree=HEAD"]
-        _, names = _git(root, "ls-files", "-z", *tree, "--", pathspec, limit=16 * 1024 * 1024)
+        _, names = _git(root, "ls-files", "-z", "--", ":(icase,literal)" + relative.parts[0],
+                        limit=16 * 1024 * 1024)
         ancestors = {relative, *relative.parents}
-        if any(Path(os.fsdecode(name)) in ancestors for name in names.split(b"\0") if name):
-            raise ValueError("migration_git_review_tracked")
-    _require(stamp == _index_stamp(index) and not _present(index.with_name("index.lock")))
-    return {"root": str(root), "head": head.strip().decode("ascii"), "index": stamp}
+        tracked = any(Path(os.fsdecode(name)) in ancestors or Path(os.fsdecode(name)).is_relative_to(relative)
+                      for name in names.split(b"\0") if name)
+        row["index"] = "tracked" if tracked else "not_tracked"
+        row["head"] = "unborn" if rc else ("tracked" if _head_covers(root, head, relative) else "not_tracked")
+    else:
+        # Even a disjoint registration with a broken current index is a gap.
+        _git(root, "ls-files", "-z", "--", ":(literal)" + candidate.name, limit=16 * 1024 * 1024)
+        row.update(index="disjoint", head="unborn" if rc else "disjoint")
+    final_head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
+    _require(final_head == (rc, raw) and stamp == _index_stamp(index) and not _present(index.with_name("index.lock")))
+    return {"root": str(root), "head": head, "index": stamp}
 
 
-def project_evidence(project: Path, archive: Path, candidate: Path, related_worktrees: tuple[Path, ...],
-                     *, check_path: Path | None = None) -> dict:
-    """Bind a complete owner-declared scope to observable project and worktree records.
+def project_evidence(project, archive, candidate, related_worktrees, *, initial_gaps=(), scan_project=True):
+    from .migration_git_discovery import discover
 
-    Return no private paths. The caller independently checks the empty marker,
-    both file handles, and the two operator declarations every time it uses this result.
-    """
+    report = scope_report()
+    gaps = report["gaps"]
+
+    def gap(path, reason):
+        label = path if isinstance(path, str) else path_label(project, path)
+        item = {"path": label, "reason": reason}
+        if item not in gaps:
+            gaps.append(item)
+
+    for path, reason in initial_gaps:
+        gap(path, reason)
     try:
         _environment_supported()
-        project, archive = _safe_absolute(project), _safe_absolute(archive)
-        candidate = Path(candidate)
-        _require(_safe_absolute(candidate.parent) == candidate.parent and candidate.is_relative_to(project)
+    except ValueError:
+        gap("@git-environment", "git_ownership_or_configuration_redirect")
+    try:
+        _require(_safe_absolute(project) == project and _safe_absolute(archive) == archive
+                 and _safe_absolute(candidate.parent) == candidate.parent and candidate.is_relative_to(project)
                  and archive.is_relative_to(project) and archive != project
                  and not candidate.is_relative_to(project / ".zettel-kasten"))
-        roots = {_safe_absolute(path) for path in related_worktrees}
-        for ancestor in {*candidate.parents, archive, *archive.parents} - {project}:
-            if _present(ancestor / ".git"):
-                roots.add(_safe_absolute(ancestor))
-        mirror = project / ".zettel-kasten" / "source"
-        pin = None
+    except (OSError, RuntimeError, ValueError):
+        gap(candidate.parent, "unsafe_project_or_copy_path")
+        raise ScopeReviewError(UNAVAILABLE, report) from None
+    profile = Path(os.environ.get("USERPROFILE") or Path.home())
+    if project == project.parent or project in (profile, *profile.parents):
+        scan_project = False
+        gap(project, "project_boundary_too_broad")
+    if scan_project:
+        roots, admins, discovered_gaps = discover(project, archive, candidate, related_worktrees)
+    else:
+        # Without an identified project boundary, inspect supplied and exact
+        # enclosing worktrees only. No recursive search or eligibility here.
+        roots, admins, discovered_gaps = set(), set(), []
+        for directory in related_worktrees:
+            try:
+                roots.add(_safe_absolute(directory))
+            except (ValueError, OSError, RuntimeError):
+                discovered_gaps.append((directory, "supplied_worktree_unavailable"))
+        for directory in {*candidate.parents, archive, *archive.parents}:
+            try:
+                if _present(directory / ".git"):
+                    roots.add(directory)
+            except OSError:
+                discovered_gaps.append((directory, "git_marker_unreadable"))
+        gap(project, "project_discovery_boundary_unavailable")
+    for path, reason in discovered_gaps:
+        gap(path, reason)
+    mirror = project / ".zettel-kasten" / "source"
+    pin = None
+    try:
         if _present(mirror.parent):
-            roots.add(_safe_absolute(mirror))
+            roots.add(mirror)
             pin = _project_pin(project, mirror)
-        owners = {}
-        visited = set()
-        protected_paths = (candidate, check_path) if check_path is not None else (candidate,)
-        for root in sorted(roots):
-            _, common, _ = _worktree_layout(root, protected_paths)
-            if (root, common) in visited:
-                continue
-            for registered in sorted(_registered_roots(root)):
-                admin, actual_common, index = _worktree_layout(registered, protected_paths)
+    except (OSError, ValueError, RuntimeError):
+        gap(mirror, "installed_project_pin_unverified")
+    report["project_pin"] = "verified" if pin else "unverified"
+    owners, visited, known_admins = {}, set(), set()
+    tracked = administration = False
+    if len(roots) > 256:
+        gap(project, "repository_limit_exceeded")
+    for root in sorted(roots)[:256]:
+        if root in visited:
+            continue
+        repository = {"path": path_label(project, root), "worktrees": []}
+        report["repositories"].append(repository)
+        try:
+            _require(_safe_absolute(root) == root)
+            admin, common, _ = _worktree_layout(root, (candidate,))
+            known_admins.update((admin, common))
+            registered, registration_gaps = _registered_roots(root)
+            for path, reason in registration_gaps:
+                gap(path, reason)
+            _require(len(registered) <= 256 and len(visited | registered) <= 256)
+        except (ValueError, OSError, RuntimeError) as error:
+            is_admin = str(error) == "migration_git_review_administration"
+            administration |= is_admin
+            gap(root, "git_administration_contains_copy" if is_admin else "repository_or_registration_unreadable")
+            continue
+        for worktree in sorted(registered):
+            visited.add(worktree)
+            row = {"path": path_label(project, worktree),
+                   "path_relation": "covers_copy" if candidate.is_relative_to(worktree) else "disjoint",
+                   "index": "unavailable", "head": "unavailable"}
+            repository["worktrees"].append(row)
+            try:
+                admin, actual_common, index = _worktree_layout(worktree, (candidate,))
                 _require(actual_common == common)
-                visited.add((registered, common))
-                owners[registered] = _check_owner(registered, index, check_path or candidate)
-                owners[registered]["admin_identity"] = activity._directory_state(admin)["identity"]
-                owners[registered]["common_identity"] = activity._directory_state(common)["identity"]
-        _require(pin or any(candidate.is_relative_to(owner) for owner in owners))
-        return {"project_pin": pin, "worktree_count": len(owners),
-                "worktrees_sha256": activity.digest([owners[root] for root in sorted(owners)])}
-    except ValueError as error:
-        if str(error) in {"migration_git_review_tracked", "migration_git_review_administration"}:
-            raise
-        raise ValueError(UNAVAILABLE) from None
-    except (OSError, RuntimeError, UnicodeError):
-        raise ValueError(UNAVAILABLE) from None
+                known_admins.update((admin, actual_common))
+                owner = _check_owner(worktree, index, candidate, row)
+                owner["admin_identity"] = activity._directory_state(admin)["identity"]
+                owner["common_identity"] = activity._directory_state(common)["identity"]
+                owners[worktree] = owner
+                if "tracked" in (row["head"], row["index"]):
+                    tracked = True
+                    gap(worktree, "exact_path_or_ancestor_tracked")
+            except (ValueError, RuntimeError, OSError) as error:
+                is_admin = str(error) == "migration_git_review_administration"
+                administration |= is_admin
+                gap(worktree, "git_administration_contains_copy" if is_admin else "index_head_or_worktree_unreadable")
+        try:
+            _require((registered, registration_gaps) == _registered_roots(root))
+        except (ValueError, OSError, RuntimeError):
+            gap(root, "worktree_registration_changed")
+    for admin in sorted(admins - known_admins):
+        gap(admin, "unresolved_git_administration")
+    if not pin and not any(candidate.is_relative_to(owner) for owner in owners):
+        gap(project, "installed_pin_or_covering_worktree_required")
+    if gaps:
+        gaps.sort(key=lambda item: (item["path"], item["reason"]))
+        reason = "migration_git_review_tracked" if tracked else (
+            "migration_git_review_administration" if administration else UNAVAILABLE)
+        raise ScopeReviewError(reason, report)
+    report["decision"] = "eligible"
+    return {"project_pin": pin, "worktree_count": len(owners), "report": report,
+            "worktrees_sha256": activity.digest([owners[root] for root in sorted(owners)])}
