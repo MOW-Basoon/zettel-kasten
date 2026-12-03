@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.74 - 2026-12-04
+
+- Review physical copies across a full migration ledger and re-offload an individually verified managed restore. See the [release scope](wom-kit/docs/releases/v0.4.74.md).
+
 ## v0.4.73 - 2026-12-03
 
 - Recognize the updater’s optional version files and check physical and Git relationships of filesystem links before approving a single migration copy. See the [release scope](wom-kit/docs/releases/v0.4.73.md).

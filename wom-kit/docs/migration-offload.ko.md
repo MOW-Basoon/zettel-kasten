@@ -40,9 +40,28 @@ $verified.migration_folder
 $verified.managed_folder
 ```
 
-이 단계는 R2에서 바이트를 순서대로 읽어 전체 크기와 SHA-256을 확인한다. 검증 기록은 아카이브의 비공개 로컬 프로필에 저장한다. 중단되면 같은 입력으로 검증을 다시 시작한다. 저장된 검증 기록과 R2의 버전 표시가 모두 일치하면 이전 결과를 재사용한다. 원격 누락·내용 불일치·키 충돌·로컬 경로 의존이 있는 항목은 보류 사유에 나온다. 누락된 키는 옛 장부와 현재 버킷에서 확인하고, 로컬 경로에만 연결된 자료는 zet의 오브제 연결을 먼저 확인한다.
+이 단계는 R2에서 바이트를 순서대로 읽어 전체 크기와 SHA-256을 확인한다. 중단되면 같은 입력으로 검증을 다시 시작한다. 이전에 검증한 내용과 R2의 현재 버전 표시가 일치하면 그 결과를 재사용할 수 있다. 전체 장부에서 고른 사본 목록과 사본별 정리 기록은 Windows 사용자 전용 저장소에 보관한다. WOM은 각 사본을 지우기 직전에 R2 상태를 다시 확인한다. 원격 누락·내용 불일치·키 충돌·로컬 경로 의존이 있는 항목은 보류 사유에 나온다. 누락된 키는 옛 장부와 현재 버킷에서 확인하고, 로컬 경로에만 연결된 자료는 zet의 오브제 연결을 먼저 확인한다.
 
-검증 결과에서 R2 내용이 일치한 사본 수(`remote_verified_count`)와 정리 승인에 포함할 수 있는 사본 수(`verified_count`)를 각각 확인한다. 한 파일이 R2와 일치해도 로컬 보호 여부가 불분명하면 전자는 1, 후자는 0이다. 빈 Git 표식 때문에 보류됐다면 다음 단건 검사로 진행한다. 다른 사유로 보류된 파일은 표시된 이유를 확인한다. 검증 기록을 안전하게 저장할 수 없어 `selection_sha256`이 비어 있을 때도 PC 사본은 그대로 둔다.
+검증 결과에서 R2 내용이 일치한 사본 수(`remote_verified_count`)와 정리 승인에 포함할 수 있는 사본 수(`verified_count`)를 각각 확인한다. 한 파일이 R2와 일치해도 로컬 보호 여부가 불분명하면 전자는 1, 후자는 0이다. `selection_sha256`이 비어 있으면 현재 결과에서 정리할 사본이 없다.
+
+#### 전체 장부에서 안전한 사본만 함께 고르기
+
+v0.4.74에서는 프로젝트 위쪽에 빈 `.git` 폴더가 있어도 아래 명령 한 번으로 현재 Git 작업트리와 폴더 연결을 조사한다. WOM은 이 근거를 장부의 여러 파일에 함께 적용한다. 같은 내용이 서로 다른 두 파일에 있으면 각각 물리적 사본 한 개로 센다. 과거 Git 설정을 보증하거나 PC 파일 경로를 하나씩 지정할 필요가 없다.
+
+```powershell
+$all = @('--all-sessions', '--store-ref', $old, '--registered-store-ref', $current,
+  '--migration-root', $source, '--migration-ledger', 'D:\sample\ledger.jsonl',
+  '--migration-key-map', 'D:\sample\keys.jsonl')
+$plan = & $wom object-storage-offload $archive @all @connection --verify-migration --dry-run --format json | ConvertFrom-Json
+$plan.git_batch_review | Select-Object candidate_count, eligible_count, held_count
+$plan.migration_folder.held_reasons
+if (-not $plan.plan_sha256) { throw '전체 검토 결과와 보류 사유를 확인하세요.' }
+$verified = & $wom object-storage-offload $archive @all @connection --verify-migration --approve --reviewed-by person:operator --expected-manifest-sha256 $plan.plan_sha256 --format json | ConvertFrom-Json
+$verified.migration_folder | Select-Object remote_verified_count, verified_count, verified_bytes, held_count
+$verified.migration_folder.held_reasons
+```
+
+첫 미리보기는 PC의 파일과 Git 상태만 읽는다. `git_batch_review.eligible_count`는 Git 확인을 통과한 수이고, R2까지 대조한 뒤 `verified_count`와 `verified_bytes`가 정리 가능한 수와 용량이다. 원격 확인 대기와 로컬 보류에는 같은 파일이 겹칠 수 있다. `managed_folder`에 표시된 별도 관리 사본은 이 선택에서 확보할 용량에 포함되지 않는다. R2 내용 불일치나 누락, 출처 보호, 초안 의존, 추가 데이터 스트림 등의 보류 사유를 확인한다. `verified_count`가 양수이고 `selection_sha256`이 있으면 **3단계**에서 그 묶음을 별도로 승인한다. 특정 파일 한 개를 더 자세히 알아볼 때에는 아래 단건 검사를 쓸 수 있다.
 
 #### 과거 Git 설정을 모를 때 보류된 한 파일 다시 확인하기
 
@@ -114,3 +133,17 @@ $one = & $wom object-storage-restore $archive --only $oid --store-ref $current @
 열기는 한시적인 비공개 읽기 링크를 브라우저로 직접 전달한다. 복원은 지정한 한 오브제의 내용을 확인하고 WOM 관리 폴더에 저장한다.
 
 빈 Git 표식 때문에 열기 영수증을 아카이브 안에 안전하게 기록할 수 없으면 Windows 사용자 전용 영역에 암호화해 보관한다. 브라우저에 파일이 열린 뒤 WOM도 `browser_opened`를 반환하는지 확인한다. 복원까지 시험하면 WOM 관리 폴더에 파일 한 개가 다시 생겨 그만큼 PC 공간을 사용한다.
+
+### 5. 복원 시험으로 생긴 관리 사본을 다시 비운다
+
+보기만 하려면 4단계의 열기를 사용한다. 복원이 필요하면 먼저 복원 미리보기의 안내를 읽는다. **이미 v0.4.73에서 복원한 관리 사본은 PC에 남는다.** 당시 영수증에는 바이트의 크기와 해시는 있어도 지금 그 자리에 있는 파일이 당시 생성된 파일인지 확인할 식별 정보가 없다. 업데이트 후에도 예전 영수증의 효력은 같다.
+
+v0.4.74에서 새로 복원한 이관 오브제는 생성 당시의 파일 신원을 서명된 기록과 대조할 수 있다. 아래 예시는 기존 zet의 같은 오브제 ID 하나를 지정한다. 예상 용량을 확인한 뒤 승인하면 WOM이 현재 R2 내용과 로컬 파일을 다시 확인한다. 파일이 교체됐거나 초안이나 보호된 출처에 필요하면 보존한다. 정리해도 zet의 연결, 출처 증빙, R2 원본은 계속 사용할 수 있다.
+
+```powershell
+$managed = & $wom object-storage-offload $archive --only $oid --store-ref $current @connection --dry-run --format json | ConvertFrom-Json
+$managed | Select-Object planned_object_count, planned_local_bytes_freed
+if ($managed.planned_object_count -eq 1 -and $managed.plan_sha256) {
+  & $wom object-storage-offload $archive --only $oid --store-ref $current @connection --approve --reviewed-by person:operator --expected-manifest-sha256 $managed.plan_sha256 --format text
+}
+```

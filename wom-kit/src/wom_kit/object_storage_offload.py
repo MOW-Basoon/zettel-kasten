@@ -41,6 +41,7 @@ from typing import Any, Callable, Mapping, Sequence
 from . import archive_services
 from . import object_storage_preservation as preservation
 from . import object_storage_restore as restore
+from . import object_storage_restore_binding as restore_binding
 from .legacy_cleanup_bound_delete import LegacyCleanupBoundDeleteError, _delete_exact_approved_file
 from .exact_human_approval import (
     ExactHumanApprovalError,
@@ -101,9 +102,7 @@ DEFAULT_MIN_SIZE_BYTES = 0
 # writers (zet revision / title remap / activity-group before-snapshots) and
 # provider recoveries append a fresh manifest record when they see no
 # available local location, so their objects stay local.
-OFFLOADABLE_PROVENANCE_SOURCES = frozenset(
-    {"b4_local_objet_capture", "tiro_lossless_recovery_bundle_capture"}
-)
+OFFLOADABLE_PROVENANCE_SOURCES = restore_binding.OFFLOADABLE_PROVENANCE_SOURCES
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _MAX_RECEIPT_BYTES = 64 * 1024
@@ -296,7 +295,8 @@ def _receipt_relative(object_id: str, source_inventory_sha256: str) -> str:
 
 
 def _source_token(
-    *, object_id: str, rows: Sequence[Mapping[str, Any]], remote_key: str, remote_source_kind: str
+    *, object_id: str, rows: Sequence[Mapping[str, Any]], remote_key: str, remote_source_kind: str,
+    restored_copy_binding: str | None = None,
 ) -> bytes:
     projection = []
     for row in rows:
@@ -318,6 +318,7 @@ def _source_token(
             "rows": projection,
             "remote_key_sha256": _sha(remote_key),
             "remote_source_kind": remote_source_kind,
+            **({"restored_copy_binding": restored_copy_binding} if restored_copy_binding else {}),
         }
     )
 
@@ -363,6 +364,7 @@ class OffloadSpec:
     receipt_token: bytes
     source_token: bytes
     target_identity_sha256: str
+    restored_copy_binding: str | None = None
 
 
 def _manifest_batch_token(specs: Sequence[OffloadSpec]) -> bytes:
@@ -502,6 +504,12 @@ class ObjectStorageOffloadPlan:
             next_actions.append(
                 "Objects without local bytes are not offload targets; object-storage-restore is the command for them."
             )
+        if self.counts.get("restored_copy_binding_unavailable_count"):
+            next_actions.append(
+                "Keep this managed copy. Its original restore record does not establish the identity of the "
+                "current file. WOM v0.4.73 and earlier did not record physical identity. Use object-storage-open "
+                "to view future objects without restoring another local copy."
+            )
         age_excluded = int(self.counts["below_min_age_count"]) + int(self.counts["captured_at_unknown_count"])
         if age_excluded:
             next_actions.append(
@@ -624,6 +632,8 @@ def _build_plan(
         "local_bytes_conflict_count": 0,
         "path_chain_unsafe_count": 0,
         "provenance_source_excluded_count": 0,
+        "restored_managed_copy_count": 0,
+        "restored_copy_binding_unavailable_count": 0,
         "referenced_by_unminted_draft_count": 0,
         "fidelity_source_of_unminted_draft_count": 0,
         "below_min_size_count": 0,
@@ -708,11 +718,16 @@ def _build_plan(
                 counts["local_bytes_conflict_count"] += 1
                 continue
             counts["offloaded_bytes_reappeared_count"] += 1
-        sources = set()
-        for row in group:
-            provenance = row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
-            sources.add(str(provenance.get("source") or ""))
-        if not sources or not sources <= OFFLOADABLE_PROVENANCE_SOURCES:
+        sources = restore_binding.provenance_sources(group)
+        restored_copy_binding = None
+        ledger = restore_binding.ledger_row(group)
+        if selected_only == object_id and restore_binding.LEDGER_SOURCE in sources:
+            if ledger is not None:
+                restored_copy_binding = restore_binding.read(root, ledger, object_id=object_id, size=size_bytes,
+                    provider=normalized_provider, store=normalized_store, remote_key=remote_key)
+            if not restored_copy_binding:
+                counts["restored_copy_binding_unavailable_count"] += 1
+        if (not sources or not sources <= OFFLOADABLE_PROVENANCE_SOURCES) and not restored_copy_binding:
             counts["provenance_source_excluded_count"] += 1
             continue
         if archive_services.objet_capture_path_chain_blockers(root, logical_key):
@@ -760,8 +775,11 @@ def _build_plan(
                     counts["below_min_age_count"] += 1
                     continue
         counts["offload_target_count"] += 1
+        if restored_copy_binding:
+            counts["restored_managed_copy_count"] += 1
         source_token = _source_token(
-            object_id=object_id, rows=group, remote_key=remote_key, remote_source_kind=remote_source_kind
+            object_id=object_id, rows=group, remote_key=remote_key, remote_source_kind=remote_source_kind,
+            restored_copy_binding=restored_copy_binding,
         )
         receipt_relative = _receipt_relative(object_id, inventory_sha256)
         specs.append(
@@ -781,6 +799,7 @@ def _build_plan(
                     source_inventory_sha256=inventory_sha256,
                 ),
                 source_token=source_token,
+                restored_copy_binding=restored_copy_binding,
                 target_identity_sha256=_target_identity(
                     archive_id=archive_id, object_id=object_id, receipt_relative=receipt_relative, source_token=source_token
                 ),
@@ -1180,6 +1199,11 @@ def _offload_one(
     if marker is not None and marker["local_identity"] != identity:
         _discard_marker(plan, spec, execution_sha256=execution_sha256)
         marker = None
+    if spec.restored_copy_binding and verifier is not None:
+        # A restored copy requires a fresh full GET in this deletion attempt,
+        # even when the shared verifier has a valid older ETag.
+        verifier.get_count += 1
+        verifier = None
     remote_state = (verifier.verify(key=spec.remote_key, object_id=spec.object_id,
         size=spec.size_bytes, heartbeat=heartbeat)["state"] if verifier is not None
         else _prove_remote(spec, transport, heartbeat=heartbeat))
@@ -1199,6 +1223,25 @@ def _offload_one(
     return _delete_after_remote_proof(plan, spec, execution_sha256=execution_sha256, heartbeat=heartbeat)
 
 
+def _check_restored_copy(plan, spec, identity):
+    _, groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
+    row = restore_binding.ledger_row(groups.get(spec.object_id, ()))
+    if row is None or plan.selected_only != spec.object_id or not identity:
+        raise _fail("object_storage_offload_plan_changed")
+    remote = restore._remote_location(row, provider_kind=plan.provider_kind, store_ref=plan.store_ref,
+                                      archive_root=plan.archive_root)
+    if not remote or remote.get("remote_key") != spec.remote_key:
+        raise _fail("object_storage_offload_plan_changed")
+    digest = restore_binding.read(plan.archive_root, row, object_id=spec.object_id, size=spec.size_bytes,
+        provider=plan.provider_kind, store=plan.store_ref, remote_key=spec.remote_key, expected_identity=identity)
+    if digest != spec.restored_copy_binding:
+        raise _fail("object_storage_offload_plan_changed")
+    retention = _draft_retention_evidence(plan.archive_root)
+    if (retention.unreadable_draft_count or retention.unreadable_fidelity_receipt_count
+            or spec.object_id in retention.referenced or spec.object_id in retention.fidelity_sources):
+        raise _fail("object_storage_offload_plan_changed")
+
+
 def _delete_after_remote_proof(plan, spec, *, execution_sha256, heartbeat):
     root = plan.archive_root
     destination = archive_services.archive_internal_path(root, spec.local_relative)
@@ -1209,6 +1252,14 @@ def _delete_after_remote_proof(plan, spec, *, execution_sha256, heartbeat):
     identity = _file_identity(destination)
     if identity is None:
         raise _fail("object_storage_offload_local_conflict")
+    revalidate = None
+    if spec.restored_copy_binding:
+        physical = restore_binding.physical_identity(destination)
+        if not physical or any(physical[field] != value for field, value in identity.items()):
+            raise _fail("object_storage_offload_plan_changed")
+        def revalidate():
+            _check_restored_copy(plan, spec, physical)
+        revalidate()
     proof = _write_marker(plan, spec, identity=identity, execution_sha256=execution_sha256)
     expected = {
         "type": "file",
@@ -1218,8 +1269,11 @@ def _delete_after_remote_proof(plan, spec, *, execution_sha256, heartbeat):
         "sha256": spec.object_id.removeprefix("sha256:"),
     }
     try:
-        _delete_exact_approved_file(root, destination, expected)
-    except LegacyCleanupBoundDeleteError:
+        if revalidate is None:
+            _delete_exact_approved_file(root, destination, expected)
+        else:
+            _delete_exact_approved_file(root, destination, expected, revalidate_deletion=revalidate)
+    except (LegacyCleanupBoundDeleteError, ObjectStorageOffloadError):
         # The bound delete cancels its disposition on any doubt: the file is
         # still there. Drop the proof so the next attempt proves afresh.
         _discard_marker(plan, spec, execution_sha256=execution_sha256)
@@ -1516,7 +1570,8 @@ class _Verifier:
                 raise ValueError("target boundary")
             group = self.groups.get(spec.object_id)
             if not group or _source_token(
-                object_id=spec.object_id, rows=group, remote_key=spec.remote_key, remote_source_kind=spec.remote_source_kind
+                object_id=spec.object_id, rows=group, remote_key=spec.remote_key, remote_source_kind=spec.remote_source_kind,
+                restored_copy_binding=spec.restored_copy_binding,
             ) != spec.source_token:
                 raise ValueError("source drift")
             return spec.target_identity_sha256
@@ -1708,6 +1763,7 @@ def _control_document(plan: ObjectStorageOffloadPlan) -> dict[str, Any]:
                 "receipt_token_sha256": _sha_bytes(spec.receipt_token),
                 "source_token_sha256": _sha_bytes(spec.source_token),
                 "target_identity_sha256": spec.target_identity_sha256,
+                **({"restored_copy_binding": spec.restored_copy_binding} if spec.restored_copy_binding else {}),
             }
             for spec in plan.specs
         ],
@@ -1802,7 +1858,13 @@ def load_object_storage_offload_plan(archive_root: Path | str, *, manifest_sha25
             or remote_source_kind not in restore._REMOTE_SOURCES
         ):
             raise _fail("object_storage_offload_control_invalid")
-        source_token = _source_token(object_id=object_id, rows=group, remote_key=remote_key, remote_source_kind=remote_source_kind)
+        restored_copy_binding = raw_spec.get("restored_copy_binding")
+        if restored_copy_binding is not None and (
+                selected_only != object_id or not isinstance(restored_copy_binding, str)
+                or not _SHA256_RE.fullmatch(restored_copy_binding)):
+            raise _fail("object_storage_offload_control_invalid")
+        source_token = _source_token(object_id=object_id, rows=group, remote_key=remote_key,
+            remote_source_kind=remote_source_kind, restored_copy_binding=restored_copy_binding)
         receipt_token = _receipt_token(
             object_id=object_id, size_bytes=size, provider_kind=provider, store_ref=store, remote_key=remote_key, source_inventory_sha256=inventory_sha
         )
@@ -1824,6 +1886,7 @@ def load_object_storage_offload_plan(archive_root: Path | str, *, manifest_sha25
                 receipt_relative=receipt_relative,
                 receipt_token=receipt_token,
                 source_token=source_token,
+                restored_copy_binding=restored_copy_binding,
                 target_identity_sha256=identity,
             )
         )
@@ -1865,7 +1928,15 @@ def _fresh_revalidated(plan: ObjectStorageOffloadPlan) -> ObjectStorageOffloadPl
         for spec in plan.specs:
             group = groups.get(spec.object_id)
             if not group or _source_token(object_id=spec.object_id, rows=group,
-                    remote_key=spec.remote_key, remote_source_kind=spec.remote_source_kind) != spec.source_token:
+                    remote_key=spec.remote_key, remote_source_kind=spec.remote_source_kind,
+                    restored_copy_binding=spec.restored_copy_binding) != spec.source_token:
+                raise _fail("object_storage_offload_plan_changed")
+            if spec.restored_copy_binding:
+                path = archive_services.archive_internal_path(plan.archive_root, spec.local_relative)
+                if restore._plain_regular_file_info(path) is not None and _read_receipt(plan, spec) is None:
+                    _check_restored_copy(plan, spec, restore_binding.physical_identity(path))
+            elif (not restore_binding.provenance_sources(group) <= OFFLOADABLE_PROVENANCE_SOURCES
+                  and _read_receipt(plan, spec) is None):
                 raise _fail("object_storage_offload_plan_changed")
         # A resumed plan re-checks retention: a draft written since the
         # approval must not lose its object.

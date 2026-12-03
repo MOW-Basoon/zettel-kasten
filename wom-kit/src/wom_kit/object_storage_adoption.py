@@ -9,6 +9,7 @@ automatically.
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import hmac
 import json
@@ -262,6 +263,7 @@ class ObjectStorageFormalAdoptionPlan:
     loaded_from_control: bool = False
     only: str | None = None
     max_objects: int | None = None
+    selected_object_ids: frozenset[str] | None = None
 
     @property
     def adoption_specs(self) -> tuple[FormalAdoptionSpec, ...]:
@@ -563,6 +565,7 @@ def plan_object_storage_formal_adoption(
     judgment_path: Path | None = None,
     only: str | None = None,
     max_objects: int | None = None,
+    selected_object_ids: frozenset[str] | None = None,
     progress: Callable[[str, str, int | None, int | None], None] | None = None,
 ) -> ObjectStorageFormalAdoptionPlan:
     try:
@@ -587,11 +590,28 @@ def plan_object_storage_formal_adoption(
         key_map_file, max_bytes=_MAX_KEY_MAP_BYTES, code="object_storage_adoption_key_map_invalid"
     )
     loaded = archive_services.read_object_storage_key_map(
-        key_map_file, max_entries=archive_services.OBJECT_STORAGE_KEY_MAP_MAX_ENTRIES
+        key_map_file, max_entries=archive_services.OBJECT_STORAGE_KEY_MAP_MAX_ENTRIES,
+        hold_conflicts=selected_object_ids is not None,
     )
     if loaded.get("blockers"):
         raise _fail("object_storage_adoption_key_map_invalid")
     key_map = loaded.get("map") or {}
+    if selected_object_ids is not None:
+        # Migration supplied a signed subset. An ambiguous mapping elsewhere
+        # may stay held, but a selected key must identify exactly one object.
+        if only or not isinstance(selected_object_ids, frozenset) or not selected_object_ids:
+            raise _fail("object_storage_adoption_key_map_invalid")
+        keys = Counter(key_map.values())
+        ambiguous = loaded["conflicting_keys"]
+        contested = {key for options in ambiguous.values() for key in options}
+        restricted = {}
+        for oid in selected_object_ids:
+            digest = _object_id(oid)[7:]
+            key = key_map.get(digest)
+            if key is None or digest in ambiguous or key in contested or keys[key] != 1:
+                raise _fail("object_storage_adoption_key_map_invalid")
+            restricted[digest] = key
+        key_map = restricted
     decisions, judgment_sha = _read_judgments(judgment_path)
     rows, groups = preservation._read_manifest_groups(root, progress=progress)
     inventory, _unique = preservation._inventory(rows, groups)
@@ -663,14 +683,15 @@ def plan_object_storage_formal_adoption(
         type(max_objects) is not int or max_objects < 1 or len(specs) > max_objects
     ):
         raise _fail("object_storage_adoption_plan_invalid")
-    source_inventory_sha = _sha(
-        {
-            "manifest_inventory_sha256": inventory["source_inventory_sha256"],
-            "key_map_sha256": key_map_sha,
-            "judgment_sha256": judgment_sha,
-            "selected_only": selected,
-        }
-    )
+    source_scope = {
+        "manifest_inventory_sha256": inventory["source_inventory_sha256"],
+        "key_map_sha256": key_map_sha,
+        "judgment_sha256": judgment_sha,
+        "selected_only": selected,
+    }
+    if selected_object_ids is not None:
+        source_scope["selected_object_ids"] = sorted(selected_object_ids)
+    source_inventory_sha = _sha(source_scope)
     # Rebind receipt names/tokens to the complete input inventory (including the
     # key map and optional judgments), rather than only the manifest inventory.
     rebound: list[FormalAdoptionSpec] = []
@@ -746,6 +767,7 @@ def plan_object_storage_formal_adoption(
         judgment_path=Path(judgment_path) if judgment_path is not None else None,
         only=only,
         max_objects=max_objects,
+        selected_object_ids=selected_object_ids,
     )
 
 
@@ -1831,6 +1853,7 @@ def _fresh_revalidated(plan: ObjectStorageFormalAdoptionPlan) -> ObjectStorageFo
         judgment_path=plan.judgment_path,
         only=plan.only,
         max_objects=plan.max_objects,
+        selected_object_ids=plan.selected_object_ids,
     )
     if current.manifest is None or current.manifest.document() != plan.manifest.document():
         raise _fail("object_storage_adoption_plan_changed")

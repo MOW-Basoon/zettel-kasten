@@ -130,7 +130,7 @@ class PreservationVerifier:
         self.get_count = 0
         self.conditional_head_count = 0
 
-    def verify(self, *, key, object_id, size, heartbeat=lambda: None):
+    def verify(self, *, key, object_id, size, heartbeat=lambda: None, require_current=False):
         from .object_storage_preservation import _call_with_heartbeat
         if (not isinstance(object_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_id)
                 or type(size) is not int or size < 0):
@@ -156,7 +156,7 @@ class PreservationVerifier:
                 return {"state": "verified_match", "method": "conditional_head", "proof": cached}
             if check.get("state") != "changed":
                 return {"state": "verification_unavailable"}
-        elif from_this_instance and cached.get("execution_sha256") == self.execution_sha256:
+        elif not require_current and from_this_instance and cached.get("execution_sha256") == self.execution_sha256:
             # No validator available: reuse only in this explicit execution.
             return {"state": "verified_match", "method": "same_execution", "proof": cached}
         self.get_count += 1

@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.74 전체 이관 장부 검토와 복원 사본 정리
+
+업데이트한 프로젝트 실행기로 전체 장부의 정리 가능 사본과 예상 용량을 확인하고 별도로 승인하세요. 이전 버전에서 복원해 생성 당시 신원을 입증할 수 없는 관리 사본은 PC에 남습니다.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0474-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.74/wom_kit-0.4.74-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.73 외부 폴더 연결을 유지한 채 이관 파일 한 개 확인
 
 프로젝트 실행기는 공식 업데이트로 기록된 버전과 파일·폴더 연결의 대상을 확인합니다. 단건 미리보기에서 연결별 결과와 확보할 용량을 확인한 뒤 그 사본의 정리를 별도로 승인하세요.

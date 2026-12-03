@@ -39,6 +39,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from . import archive_services
 from . import object_storage_preservation as preservation
+from . import object_storage_restore_binding as binding
 from . import object_storage_setup_registration
 from .exact_human_approval import (
     ExactHumanApprovalError,
@@ -575,6 +576,18 @@ class ObjectStorageRestorePlan:
                 "Objects without a WOM-verified wom_uploaded location for this store cannot be restored; "
                 "formal adoption or a WOM upload must record the remote bytes first."
             )
+        if self.counts.get("ledger_managed_copy_count") and self.mode == MODE_RESTORE:
+            next_actions.append(
+                "Restoring creates a managed local copy. To free it later, preview object-storage-offload "
+                "--only <object-id> and approve its exact plan. A newly created file needs its signed "
+                "physical restore record and a fresh remote check. Existing copies from v0.4.73 or earlier, "
+                "or copies without that record, must stay local. Use object-storage-open to view without restoring."
+            )
+        if self.counts.get("managed_copy_cleanup_protected_count"):
+            next_actions.append(
+                "This restore includes protected sources or copies without the evidence needed for later "
+                "managed offload. Plan to keep their local bytes. Use object-storage-open for a temporary view."
+            )
         return {
             "schema_version": PLAN_SCHEMA,
             **(self.scope.summary(int(self.counts.get("unique_object_count") or 0)) if self.scope else {"scope_kind": "legacy_all_sessions"}),
@@ -681,6 +694,8 @@ def _build_plan(
         "wom_uploaded_source_count": 0,
         "bytes_preserved_receipt_source_count": 0,
         "already_present_count": 0,
+        "ledger_managed_copy_count": 0,
+        "managed_copy_cleanup_protected_count": 0,
         "local_conflict_count": 0,
         "restore_target_count": 0,
         "verify_target_count": 0,
@@ -738,9 +753,20 @@ def _build_plan(
                 counts["local_conflict_count"] += 1
                 continue
             if mode == MODE_RESTORE:
+                sources = binding.provenance_sources(group)
+                ledger_candidate = binding.ledger_row(group) is not None
+                if binding.LEDGER_SOURCE in sources:
+                    counts["ledger_managed_copy_count"] += 1
                 if destination == "present_verified" and local_state == "available":
                     counts["already_present_count"] += 1
                     continue
+                private_available = (selected_only != object_id or not ledger_candidate
+                    or binding.private_record_available(root, _receipt_relative(object_id, inventory_sha256)))
+                if (remote_source_kind != REMOTE_SOURCE_WOM_UPLOADED or
+                        (not sources <= binding.OFFLOADABLE_PROVENANCE_SOURCES and
+                         (not ledger_candidate or local_state == "available" or destination == "present_verified"
+                          or not private_available))):
+                    counts["managed_copy_cleanup_protected_count"] += 1
                 counts["restore_target_count"] += 1
                 if local_state == "absent":
                     counts["local_location_add_count"] += 1
@@ -961,6 +987,7 @@ def _fetch_and_promote(
     transport: archive_services.ObjectStorageTransport,
     *,
     heartbeat: Callable[[], None],
+    record_promoted_identity: Callable[[dict], None] | None = None,
 ) -> tuple[str, str, str | None]:
     """Return (restore_status, remote_state, review_reason) for one object.
 
@@ -1030,6 +1057,11 @@ def _fetch_and_promote(
         except OSError:
             pass
         raise _fail("object_storage_restore_local_write_failed")
+    # Bind the identity of the verified download before create-only promotion.
+    # An existing destination, including a matching replacement, gets no such proof.
+    promoted_identity = None
+    if record_promoted_identity is not None:
+        promoted_identity = binding.physical_identity(sink)
     try:
         with exact_operation_writer_lock(root, timeout_seconds=30) if plan.concurrent else nullcontext():
             _assert_disposal_available(plan, specs=(spec,))
@@ -1055,6 +1087,14 @@ def _fetch_and_promote(
         raise _fail("object_storage_restore_local_write_failed") from None
     if _destination_state(root, spec.object_id, spec.size_bytes, heartbeat=heartbeat) != "present_verified":
         raise _fail("object_storage_restore_local_write_failed")
+    if promoted_identity is not None:
+        installed_identity = binding.physical_identity(destination)
+        # NTFS can preserve a recently deleted destination's creation time
+        # when the new file is renamed into that name (file-system tunneling).
+        # Match the promoted file ID and record its actual final creation time.
+        if installed_identity and all(installed_identity[field] == promoted_identity[field]
+                                      for field in ("device", "inode", "size", "mtime_ns")):
+            record_promoted_identity(installed_identity)
     return STATUS_BYTES_RESTORED, "verified_match", None
 
 
@@ -1484,6 +1524,15 @@ class _Writer:
         self.receipts_created_count = 0
         self.manifest_update_count = 0
         self.manifest_index_lifecycle = _ManifestIndexLifecycle()
+        self.bound_restores = 0
+        self.unbound_restores = 0
+        self.ledger_candidates = {}
+        if plan.mode == MODE_RESTORE and plan.counts.get("ledger_managed_copy_count"):
+            _, groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
+            for spec in plan.specs:
+                group = groups.get(spec.object_id, ())
+                if binding.LEDGER_SOURCE in binding.provenance_sources(group):
+                    self.ledger_candidates[spec.object_id] = binding.ledger_row(group)
 
     def write_field(self, *, target_kind: str, target_ref: str, field_ref: str, value: bytes | None, heartbeat: Callable[[], None]) -> None:
         if target_kind == "object_storage_restore_receipt":
@@ -1500,18 +1549,27 @@ class _Writer:
             existing = _read_receipt(self.plan, spec)
             if existing is not None:
                 return
+            ledger = self.ledger_candidates.get(spec.object_id)
+            captured = []
+            eligible = (ledger is not None and spec.needs_local_location
+                        and spec.remote_source_kind == REMOTE_SOURCE_WOM_UPLOADED)
             restore_status, remote_state, review_reason = _fetch_and_promote(
-                self.plan, spec, self.transport, heartbeat=heartbeat
-            )
+                self.plan, spec, self.transport, heartbeat=heartbeat,
+                record_promoted_identity=captured.append if eligible else None)
             if remote_state != "not_queried":
                 self.provider_get_count += 1
-            _create_receipt(
+            receipt = _create_receipt(
                 self.plan,
                 spec,
                 restore_status=restore_status,
                 remote_state=remote_state,
                 review_reason=review_reason,
             )
+            if spec.object_id in self.ledger_candidates and restore_status == STATUS_BYTES_RESTORED:
+                if captured and binding.record(self.plan.archive_root, spec, receipt, ledger, captured[0]):
+                    self.bound_restores += 1
+                else:
+                    self.unbound_restores += 1
             self.receipts_created_count += 1
             self.status_counts[restore_status] += 1
             # GET, byte verification, optional create-only promotion and the
@@ -1554,6 +1612,10 @@ def _approval_binding(plan: ObjectStorageRestorePlan) -> ExactOperationApprovalB
                 "remote_object_is_never_deleted",
                 "existing_local_file_is_never_overwritten",
                 "review_required_objects_keep_no_local_location",
+                *(("managed_copy_needs_physical_restore_evidence_for_later_offload",)
+                  if plan.counts.get("ledger_managed_copy_count") else ()),
+                *(("restored_protected_sources_must_stay_local",)
+                  if plan.counts.get("managed_copy_cleanup_protected_count") else ()),
             ),
         )
     except Exception:
@@ -1839,6 +1901,11 @@ def _result_document(plan: ObjectStorageRestorePlan, core: Mapping[str, Any], wr
         "execution": dict(core),
         "planned_object_count": len(plan.specs),
         "receipts_created_count": writer.receipts_created_count,
+        "managed_copy_binding_recorded_count": writer.bound_restores,
+        "managed_copy_binding_unavailable_count": writer.unbound_restores,
+        **({"next_safe_actions": ["Keep the restored managed copy. A physical restore record could not "
+                                  "be established. Use object-storage-open for a future temporary view."]}
+           if writer.unbound_restores else {}),
         "provider_get_call_count": writer.provider_get_count,
         "status_counts": dict(writer.status_counts),
         "manifest_location_updates": writer.manifest_update_count,
