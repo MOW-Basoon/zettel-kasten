@@ -148274,7 +148274,7 @@ class _S3CompatibleTransport:
         response = self._dispatch(method="HEAD", key=key,
             payload_hash=SIGV4_UNSIGNED_PAYLOAD, extra_headers={"if-match": etag})
         if response.get("transport_error"):
-            return {"state": "unavailable"}
+            return {"state": "unavailable", "reason": "conditional_head_transport_error"}
         status = response.get("status")
         if status in (404, 412):
             return {"state": "changed"}
@@ -148282,7 +148282,9 @@ class _S3CompatibleTransport:
         returned = strong_etag(headers.get("etag")) if isinstance(headers, dict) else None
         size = _object_storage_parse_content_length(headers.get("content-length")) if isinstance(headers, dict) else None
         if status != 200 or returned != etag or size is None:
-            return {"state": "unavailable"}
+            if type(status) is int and 100 <= status <= 599 and status != 200:
+                return {"state": "unavailable", "reason": "conditional_head_http_error", "http_status": status}
+            return {"state": "unavailable", "reason": "conditional_head_validator_unavailable"}
         return {"state": "unchanged", "etag": returned, "size": size}
 
     def head_object(self, *, key: str, presence_only: bool = False) -> dict[str, Any]:
@@ -148311,6 +148313,7 @@ class _S3CompatibleTransport:
                 "size": None,
                 "checksum_sha256": None,
                 "presence_state": "unavailable",
+                "reason": "head_transport_error", "whole_get_attempted": False,
             }
         if head_status == 404:
             return {
@@ -148325,6 +148328,8 @@ class _S3CompatibleTransport:
                 "size": None,
                 "checksum_sha256": None,
                 "presence_state": "unavailable",
+                "reason": "head_http_error", "whole_get_attempted": False,
+                **({"http_status": head_status} if 100 <= head_status <= 599 else {}),
             }
         head_headers = head.get("headers") or {}
         size = None
@@ -148342,9 +148347,11 @@ class _S3CompatibleTransport:
                 "verification_state": "complete" if size is not None else "unavailable",
             }
         # GetObject and hash the streamed bytes to the whole-object sha256 hex.
+        observation = {"whole_get_attempted": True}
         checksum_hex, verified_size, verification_complete, get_etag = self._get_object_sha256_evidence_with_etag(
             key,
             expected_size=size,
+            observation=observation,
         )
         return {
             "present": True,
@@ -148353,6 +148360,7 @@ class _S3CompatibleTransport:
             "presence_state": "present",
             "verification_state": "complete" if verification_complete else "unavailable",
             "whole_get_etag": get_etag if verification_complete else None,
+            **observation,
         }
 
     def _get_object_sha256_hex(self, key: str) -> str | None:
@@ -148368,6 +148376,7 @@ class _S3CompatibleTransport:
         key: str,
         *,
         expected_size: int | None,
+        observation: dict[str, Any] | None = None,
     ) -> tuple[str | None, int | None, bool, str | None]:
         # GET the object body and return its lowercase-hex sha256, or None if the
         # object could not be read completely. The default sender supplies only
@@ -148377,6 +148386,20 @@ class _S3CompatibleTransport:
         from .remote_preservation_proof import strong_etag
         headers = response.get("headers") or {}
         etag = strong_etag(headers.get("etag")) if isinstance(headers, dict) else None
+        if observation is not None:
+            if response.get("transport_error"):
+                observation["reason"] = "get_transport_error"
+            elif status != 200:
+                observation["reason"] = "get_http_error"
+                if 100 <= status <= 599:
+                    observation["http_status"] = status
+            elif response.get("body_complete") is not False:
+                measured = response.get("body_size")
+                body = response.get("body")
+                if response.get("body_complete") is True and type(measured) is int and measured >= 0:
+                    observation["whole_get_body_bytes"] = measured
+                elif "body_complete" not in response and isinstance(body, (bytes, bytearray)):
+                    observation["whole_get_body_bytes"] = len(body)
         if response.get("transport_error") or status != 200:
             return None, None, False, None
         if "body_complete" in response or "body_sha256" in response:

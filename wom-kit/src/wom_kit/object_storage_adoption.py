@@ -264,6 +264,7 @@ class ObjectStorageFormalAdoptionPlan:
     only: str | None = None
     max_objects: int | None = None
     selected_object_ids: frozenset[str] | None = None
+    migration_observation_sha256: str | None = None
 
     @property
     def adoption_specs(self) -> tuple[FormalAdoptionSpec, ...]:
@@ -566,6 +567,7 @@ def plan_object_storage_formal_adoption(
     only: str | None = None,
     max_objects: int | None = None,
     selected_object_ids: frozenset[str] | None = None,
+    migration_observation_sha256: str | None = None,
     progress: Callable[[str, str, int | None, int | None], None] | None = None,
 ) -> ObjectStorageFormalAdoptionPlan:
     try:
@@ -691,6 +693,10 @@ def plan_object_storage_formal_adoption(
     }
     if selected_object_ids is not None:
         source_scope["selected_object_ids"] = sorted(selected_object_ids)
+    if migration_observation_sha256 is not None:
+        if not selected_object_ids or not _SHA256_RE.fullmatch(migration_observation_sha256):
+            raise _fail("object_storage_adoption_plan_invalid")
+        source_scope["migration_observation_sha256"] = migration_observation_sha256
     source_inventory_sha = _sha(source_scope)
     # Rebind receipt names/tokens to the complete input inventory (including the
     # key map and optional judgments), rather than only the manifest inventory.
@@ -768,6 +774,7 @@ def plan_object_storage_formal_adoption(
         only=only,
         max_objects=max_objects,
         selected_object_ids=selected_object_ids,
+        migration_observation_sha256=migration_observation_sha256,
     )
 
 
@@ -790,6 +797,8 @@ class ObjectStorageHeadQueryResult:
     present: bool
     size_match: bool
     observed_size: int | None
+    reason: str | None = None
+    http_status: int | None = None
 
     def public_document(self) -> dict[str, Any]:
         return {
@@ -821,17 +830,28 @@ class ObjectStorageHeadQueryAdapter:
         try:
             result = self.transport.head_object(key=remote_key, presence_only=True)
         except Exception:
-            return ObjectStorageHeadQueryResult("unavailable", False, False, None)
+            return ObjectStorageHeadQueryResult("unavailable", False, False, None, "head_transport_error")
         heartbeat()
+        if not isinstance(result, dict):
+            return ObjectStorageHeadQueryResult("unavailable", False, False, None)
         if (
             result.get("presence_state") == "unavailable"
             or result.get("verification_state") == "unavailable"
         ):
-            return ObjectStorageHeadQueryResult("unavailable", False, False, None)
+            reason = result.get("reason")
+            status = result.get("http_status")
+            return ObjectStorageHeadQueryResult(
+                "unavailable", False, False, None,
+                reason if reason in ("head_http_error", "head_transport_error") else None,
+                status if type(status) is int and 100 <= status <= 599 else None,
+            )
         present = result.get("present") is True
         observed = result.get("size") if type(result.get("size")) is int else None
         if not present:
-            return ObjectStorageHeadQueryResult("absent", False, False, observed)
+            absent = result.get("present") is False and result.get("presence_state") == "absent"
+            return ObjectStorageHeadQueryResult("absent" if absent else "unavailable", False, False, observed)
+        if result.get("presence_state") not in (None, "present") or result.get("verification_state") not in (None, "complete"):
+            return ObjectStorageHeadQueryResult("unavailable", False, False, observed)
         if observed != expected_size:
             return ObjectStorageHeadQueryResult("size_mismatch", True, False, observed)
         return ObjectStorageHeadQueryResult("verified_match", True, True, observed)
@@ -923,12 +943,12 @@ def _read_receipt(
 
 
 def _create_receipt(
-    plan: ObjectStorageFormalAdoptionPlan, spec: FormalAdoptionSpec
+    plan: ObjectStorageFormalAdoptionPlan, spec: FormalAdoptionSpec, *, verified_at: str | None = None
 ) -> dict[str, Any]:
     existing = _read_receipt(plan, spec)
     if existing is not None:
         return existing
-    document = _receipt_document(plan, spec, verified_at=_now_iso())
+    document = _receipt_document(plan, spec, verified_at=verified_at or _now_iso())
     raw = _canonical(document) + b"\n"
     preservation._create_or_match_receipt(
         plan.archive_root,
@@ -980,6 +1000,18 @@ def _location_owned_by_spec(
         and location.get("provider_confirmation_by_wom_kit") is True
         and location.get("byte_verification_by_wom_kit") is False
     )
+
+
+def _require_publishable_location(
+    locations: Sequence[Mapping[str, Any]], plan: ObjectStorageFormalAdoptionPlan, spec: FormalAdoptionSpec,
+) -> None:
+    # Restore requires exactly one official location for this provider and store.
+    # A verified location belonging to this execution is valid on resume.
+    official = [location for location in locations if location.get("provider") == "object_storage"
+                and location.get("availability") == "wom_uploaded"
+                and location.get("provider_kind") == plan.provider_kind and location.get("store_ref") == plan.store_ref]
+    if official and (len(official) != 1 or not _location_owned_by_spec(official[0], plan, spec)):
+        raise _fail("object_storage_adoption_plan_changed")
 
 
 def _load_current_rows(plan: ObjectStorageFormalAdoptionPlan) -> list[dict[str, Any]]:
@@ -1137,6 +1169,8 @@ def _apply_manifest_batch(
             if current_source != spec.source_token:
                 raise _fail("object_storage_adoption_plan_changed")
             locations = _locations(row)
+            if destination_present:
+                _require_publishable_location(locations, plan, spec)
             owned = [item for item in locations if _location_owned_by_spec(item, plan, spec)]
             if len(owned) > 1:
                 raise _fail("object_storage_adoption_plan_changed")
@@ -1417,6 +1451,7 @@ class _Verifier:
         self.transport = transport
         self.by_target = {item.receipt_relative: item for item in plan.specs}
         self.remote_verified: set[str] = set()
+        self.migration_observed_at: Mapping[str, str] | None = None
         _rows, self.groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
 
     def target_identity_sha256(
@@ -1470,7 +1505,10 @@ class _Verifier:
             if receipt is None:
                 return None
             if target_ref not in self.remote_verified:
-                _head_verify(self.transport, spec, heartbeat=heartbeat)
+                if self.migration_observed_at is None:
+                    _head_verify(self.transport, spec, heartbeat=heartbeat)
+                elif receipt.get("verified_at") != self.migration_observed_at[spec.object_id]:
+                    raise _fail("object_storage_adoption_receipt_conflict")
                 self.remote_verified.add(target_ref)
             return spec.receipt_token
         if (
@@ -1492,6 +1530,7 @@ class _Writer:
         self.transport = transport
         self.by_target = {item.receipt_relative: item for item in plan.specs}
         self.remote_head_verified_count = 0
+        self.migration_observed_at: Mapping[str, str] | None = None
         self.receipts_created_count = 0
         self.manifest_update_count = 0
         self.manifest_index_lifecycle = _ManifestIndexLifecycle()
@@ -1518,9 +1557,12 @@ class _Writer:
                 raise ValueError("write boundary")
             existing = _read_receipt(self.plan, spec)
             if existing is None:
-                _head_verify(self.transport, spec, heartbeat=heartbeat)
+                if self.migration_observed_at is None:
+                    _head_verify(self.transport, spec, heartbeat=heartbeat)
+                    _create_receipt(self.plan, spec)
+                else:
+                    _create_receipt(self.plan, spec, verified_at=self.migration_observed_at[spec.object_id])
                 self.remote_head_verified_count += 1
-                _create_receipt(self.plan, spec)
                 self.receipts_created_count += 1
             return
         if (
@@ -1854,6 +1896,7 @@ def _fresh_revalidated(plan: ObjectStorageFormalAdoptionPlan) -> ObjectStorageFo
         only=plan.only,
         max_objects=plan.max_objects,
         selected_object_ids=plan.selected_object_ids,
+        migration_observation_sha256=plan.migration_observation_sha256,
     )
     if current.manifest is None or current.manifest.document() != plan.manifest.document():
         raise _fail("object_storage_adoption_plan_changed")
@@ -1868,11 +1911,22 @@ def _apply_with_store(
     *,
     resume: bool,
     progress_hook: Callable[[ExactOperationProgress], None] | None,
+    migration_attempt: bytes | None = None,
 ) -> dict[str, Any]:
     if plan.manifest is None:
         raise _fail("object_storage_adoption_no_writes")
     _require_manifest_index_authority(plan)
     payloads, writer, verifier = _execution_adapters(plan, transport)
+    # The initial planning read precedes the writer lock. A competing plan's
+    # receipt must be caught here even when resuming an old persisted control.
+    for spec in plan.adoption_specs:
+        for row in verifier.groups.get(spec.object_id, ()):
+            _require_publishable_location(_locations(row), plan, spec)
+    if migration_attempt is not None:
+        from .migration_adoption_batch import load_for_publication
+        observed = load_for_publication(plan, transport, migration_attempt)
+        writer.migration_observed_at = observed
+        verifier.migration_observed_at = observed
     core = apply_exact_operation(
         plan.manifest,
         payloads=payloads,
@@ -1935,6 +1989,7 @@ def _apply_core(
     transport_factory: Callable[[], archive_services.ObjectStorageTransport],
     resume: bool = False,
     progress_hook: Callable[[ExactOperationProgress], None] | None = None,
+    migration_attempt: bytes | None = None,
 ) -> dict[str, Any]:
     current = _fresh_revalidated(plan)
     _require_manifest_index_authority(current)
@@ -1957,6 +2012,7 @@ def _apply_core(
             checkpoints,
             resume=resume,
             progress_hook=progress_hook,
+            migration_attempt=migration_attempt,
         )
 
 
@@ -1966,6 +2022,7 @@ def execute_object_storage_formal_adoption(
     reviewer_claim: str,
     transport_factory: Callable[[], archive_services.ObjectStorageTransport],
     progress_hook: Callable[[ExactOperationProgress], None] | None = None,
+    migration_attempt: bytes | None = None,
 ) -> dict[str, Any]:
     if not plan.approveable:
         raise _fail("object_storage_adoption_no_writes")
@@ -1979,6 +2036,7 @@ def execute_object_storage_formal_adoption(
             context=context,
             transport_factory=transport_factory,
             progress_hook=progress_hook,
+            migration_attempt=migration_attempt,
         ),
     )
 

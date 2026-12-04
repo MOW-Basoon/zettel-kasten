@@ -19,6 +19,20 @@ SCHEMA = "wom-kit/remote-preservation-proof/v1"
 # read (they are only an optimization and a fresh GET replaces them).
 ROOT = "profiles/local/remote-byte-proofs"
 
+_REMOTE_FAILURES = frozenset({"conditional_head_transport_error", "conditional_head_http_error",
+    "conditional_head_validator_unavailable", "head_transport_error", "head_http_error",
+    "get_transport_error", "get_http_error"})
+
+
+def _unavailable(result, reason):
+    reported = result.get("reason")
+    failure = {"state": "verification_unavailable", "reason":
+               reported if isinstance(reported, str) and reported in _REMOTE_FAILURES else reason}
+    status = result.get("http_status")
+    if type(status) is int and 100 <= status <= 599:
+        failure["http_status"] = status
+    return failure
+
 
 def strong_etag(value):
     if isinstance(value, str) and re.fullmatch(r'"[\x21\x23-\x7e]+"', value):
@@ -129,74 +143,132 @@ class PreservationVerifier:
         self.proofs = shared if isinstance(shared, dict) else {}
         self.get_count = 0
         self.conditional_head_count = 0
+        self.full_get_count = 0
+        self.full_get_bytes = 0
+        self.unmeasured_read_count = 0
+        self.proof_reuse_count = 0
+        self.proof_reuse_bytes = 0
+        self.proof_write_count = 0
+        self.proof_write_failure_count = 0
+        self.same_execution_reuse_count = 0
+
+    def metrics(self):
+        """GET bodies and validator reuses, independent of physical copy counts.
+
+        Incomplete downloads may have transferred bytes; never attribute their
+        advertised full size to observed traffic.
+        """
+        return {"full_get_count": self.full_get_count, "full_get_bytes": self.full_get_bytes,
+                "unmeasured_read_count": self.unmeasured_read_count,
+                "conditional_head_count": self.conditional_head_count, "proof_reuse_count": self.proof_reuse_count,
+                "proof_reuse_bytes": self.proof_reuse_bytes, "proof_write_count": self.proof_write_count,
+                "proof_write_failure_count": self.proof_write_failure_count,
+                "same_execution_reuse_count": self.same_execution_reuse_count}
+
+    def _binding(self, key, object_id, size):
+        remote = getattr(self.transport, "preservation_binding", lambda: None)()
+        binding = {"remote": remote, "store_ref": self.store_ref, "key": key, "object_id": object_id, "size": size}
+        scope = getattr(self.proof_store, "scope_binding", None)
+        if scope is not None:
+            binding["migration_scope"] = scope
+        return binding
+
+    def _measure_get(self, result):
+        if result.get("whole_get_attempted") is False or result.get("presence_state") == "absent":
+            return
+        measured = result.get("whole_get_body_bytes")
+        if result.get("whole_get_attempted") is True:
+            self.full_get_count += 1
+            if type(measured) is int and measured >= 0:
+                self.full_get_bytes += measured
+                return
+        elif (type(result.get("size")) is int and result["size"] >= 0 and result.get("present") is True
+              and result.get("verification_state") in (None, "complete")
+              and isinstance(result.get("checksum_sha256"), str) and re.fullmatch("[a-f0-9]{64}", result["checksum_sha256"])):
+            # The older transport contract likewise supplies a whole-body digest.
+            self.full_get_count += 1
+            self.full_get_bytes += result["size"]
+            return
+        self.unmeasured_read_count += 1
 
     def verify(self, *, key, object_id, size, heartbeat=lambda: None, require_current=False):
+        from .operation_cancellation import OperationCancelled
         from .object_storage_preservation import _call_with_heartbeat
         if (not isinstance(object_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_id)
                 or type(size) is not int or size < 0):
             return {"state": "verification_unavailable"}
-        identity = getattr(self.transport, "preservation_binding", lambda: None)()
-        binding = {"remote": identity, "store_ref": self.store_ref, "key": key,
-                   "object_id": object_id, "size": size}
+        binding = self._binding(key, object_id, size)
         token = hashlib.sha256(_canonical(binding)).hexdigest()
         # Revalidate against remote mutation without downloading the bytes again.
         cached = self.proofs.get(token)
         from_this_instance = cached is not None
-        if cached is None and self.proof_store is not None and identity:
+        if cached is None and self.proof_store is not None and binding["remote"]:
             cached = self.proof_store.load(binding)
         conditional = getattr(self.transport, "head_object_if_match", None)
         if cached is not None and strong_etag(cached.get("etag")) and conditional:
             self.conditional_head_count += 1
             try:
                 check = _call_with_heartbeat(lambda: conditional(key=key, etag=cached["etag"]), heartbeat=heartbeat)
+            except OperationCancelled:
+                raise
             except Exception:
-                return {"state": "verification_unavailable"}
-            if check.get("state") == "unchanged" and check.get("size") == size and check.get("etag") == cached["etag"]:
+                return _unavailable({}, "conditional_head_unavailable")
+            if not isinstance(check, dict):
+                return _unavailable({}, "conditional_head_unavailable")
+            if (check.get("state") == "unchanged" and type(check.get("size")) is int
+                    and check["size"] == size and check.get("etag") == cached["etag"]):
                 self.proofs[token] = cached
+                self.proof_reuse_count += 1
+                self.proof_reuse_bytes += size
                 return {"state": "verified_match", "method": "conditional_head", "proof": cached}
             if check.get("state") != "changed":
-                return {"state": "verification_unavailable"}
+                return _unavailable(check, "conditional_head_unavailable")
         elif not require_current and from_this_instance and cached.get("execution_sha256") == self.execution_sha256:
             # No validator available: reuse only in this explicit execution.
+            self.same_execution_reuse_count += 1
             return {"state": "verified_match", "method": "same_execution", "proof": cached}
         self.get_count += 1
         try:
             result = _call_with_heartbeat(lambda: self.transport.head_object(key=key, presence_only=False), heartbeat=heartbeat)
+        except OperationCancelled:
+            raise
         except Exception:
-            return {"state": "verification_unavailable"}
+            self.unmeasured_read_count += 1
+            return _unavailable({}, "full_read_unavailable")
         return self.accept(key=key, object_id=object_id, size=size, result=result)
 
     def accept(self, *, key, object_id, size, result):
         """Record a just-completed whole GET from an existing upload writer."""
-        identity = getattr(self.transport, "preservation_binding", lambda: None)()
-        binding = {"remote": identity, "store_ref": self.store_ref, "key": key,
-                   "object_id": object_id, "size": size}
+        binding = self._binding(key, object_id, size)
         token = hashlib.sha256(_canonical(binding)).hexdigest()
         if not isinstance(result, dict):
-            return {"state": "verification_unavailable"}
+            self.unmeasured_read_count += 1
+            return _unavailable({}, "full_read_unavailable")
+        self._measure_get(result)
         if result.get("presence_state") == "absent" and result.get("present") is False:
             return {"state": "absent"}
         if result.get("presence_state") != "present" or result.get("present") is not True:
-            return {"state": "verification_unavailable"}
+            return _unavailable(result, "head_unavailable")
         if type(result.get("size")) is not int or result.get("verification_state") not in (None, "complete"):
-            return {"state": "verification_unavailable"}
+            return _unavailable(result, "full_read_incomplete")
         if result["size"] != size:
             return {"state": "size_mismatch"}
         checksum = result.get("checksum_sha256")
         if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
-            return {"state": "verification_unavailable"}
+            return _unavailable(result, "full_read_checksum_unavailable")
         if not hmac.compare_digest(checksum, object_id[7:]):
             return {"state": "checksum_mismatch"}
         proof = {"schema": SCHEMA, "binding": binding, "sha256": checksum, "size": size,
                  "etag": strong_etag(result.get("whole_get_etag")), "execution_sha256": self.execution_sha256}
         self.proofs[token] = proof
-        if self.proof_store is not None and identity and proof["etag"]:
+        if self.proof_store is not None and binding["remote"] and proof["etag"]:
             try:
                 self.proof_store.save(proof)
+                self.proof_write_count += 1
             except Exception:
                 # Failure to retain an optimization cannot invent cached proof.
                 # The just-completed full GET is still valid for this execution.
-                pass
+                self.proof_write_failure_count += 1
         return {"state": "verified_match", "method": "whole_get", "proof": proof}
 
 
