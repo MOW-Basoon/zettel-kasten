@@ -152,3 +152,82 @@ class MigrationAdoptionBatchTests(unittest.TestCase):
         self.assertEqual(page["held"], [{"item_ref": batch.item_reference(selection, target),
             "stage": "location_registration_content", "reason_code": "remote_checksum_mismatch"}])
         self.assertTrue(all(Path(item["path"]).is_file() for item in record["inventory"]["matches"]))
+
+    @staticmethod
+    def _plan(fixture, oids):
+        return adoption.plan_object_storage_formal_adoption(
+            fixture.root, key_map_path=fixture.mapping, store_ref=fixture.store_ref,
+            selected_object_ids=frozenset(oids))
+
+    def test_competing_plan_commits_between_planning_and_archive_writer_lock(self):
+        f, path, transport, _, record = self._fixture()
+        pending = record["adoption_required"]
+        stale = adoption._fresh_revalidated(self._plan(f, pending))
+        first = stale.specs[0]
+        options = {"reviewer_claim": "person:test", "transport_factory": lambda: transport}
+        winner = self._plan(f, [first.object_id])
+        self.assertTrue(adoption.execute_object_storage_formal_adoption(winner, **options)["ok"])
+        after_winner = path.read_bytes()
+        # Both callers validated the old plan; only the first has published.
+        with patch.object(adoption, "_fresh_revalidated", return_value=stale):
+            with self.assertRaises(ExactHumanApprovalWorkflowError):
+                adoption.execute_object_storage_formal_adoption(stale, **options)
+        self.assertEqual(path.read_bytes(), after_winner)
+        self.assertFalse((f.root / first.receipt_relative).exists())
+        self.assertTrue((f.root / winner.specs[0].receipt_relative).is_file())
+
+    def test_interrupted_formal_control_rejects_location_published_by_another_receipt(self):
+        f, path, transport, _, record = self._fixture()
+        pending = record["adoption_required"]
+        # Legacy standalone controls require digest-addressed provider keys.
+        keys = {oid: "originals/" + oid[7:] for oid in pending}
+        f._write(f.mapping, [{"sha256": oid[7:], "remote_key": key} for oid, key in keys.items()])
+        original_query = transport.head_object
+        lookup = {key: pending[oid] for oid, key in keys.items()}
+        transport.head_object = lambda *, key, presence_only: original_query(key=lookup[key], presence_only=presence_only)
+        old = self._plan(f, pending)
+        first, last = old.specs
+        options = {"reviewer_claim": "person:test", "transport_factory": lambda: transport}
+        query = transport.head_object
+        authorities = []
+        assert_approved = adoption._assert_approved
+
+        def capture(*args):
+            authority = assert_approved(*args)
+            authorities.append(authority)
+            return authority
+
+        def stop(*, key, presence_only):
+            if key == last.remote_key:
+                return {"presence_state": "unavailable"}
+            return query(key=key, presence_only=presence_only)
+
+        with patch.object(adoption, "_assert_approved", side_effect=capture), patch.object(transport, "head_object", stop):
+            with self.assertRaises(ExactHumanApprovalWorkflowError):
+                adoption.execute_object_storage_formal_adoption(old, **options)
+        self.assertTrue((f.root / first.receipt_relative).is_file())
+        key = authorities[0]
+        execution = adoption.exact_operation_execution_sha256(old.manifest, approval_authority=key)
+        winner = self._plan(f, [first.object_id])
+        # Interrupt this competing operation after its manifest update. It can
+        # resume using its own published receipt without adding a location.
+        with patch.object(adoption, "_assert_approved", side_effect=capture), patch.object(
+                adoption.FileExactOperationCheckpointStore, "finalize", side_effect=OSError):
+            with self.assertRaises(ExactHumanApprovalWorkflowError):
+                adoption.execute_object_storage_formal_adoption(winner, **options)
+        after_winner = path.read_bytes()
+        own = authorities[-1]
+        current = adoption.load_object_storage_formal_adoption_plan(f.root, manifest_sha256=winner.manifest.manifest_sha256)
+        recovered = adoption.resume_object_storage_formal_adoption(current, approval_id=own.approval_id,
+            execution_sha256=adoption.exact_operation_execution_sha256(winner.manifest, approval_authority=own), **options)
+        self.assertTrue(recovered["ok"])
+        self.assertEqual(path.read_bytes(), after_winner)
+        loaded = adoption.load_object_storage_formal_adoption_plan(f.root, manifest_sha256=old.manifest.manifest_sha256)
+        with patch.object(adoption, "_require_publishable_location", wraps=adoption._require_publishable_location) as check:
+            with self.assertRaises(ExactHumanApprovalWorkflowError):
+                adoption.resume_object_storage_formal_adoption(loaded, approval_id=key.approval_id,
+                                                              execution_sha256=execution, **options)
+            self.assertTrue(check.called)
+        self.assertEqual(path.read_bytes(), after_winner)
+        self.assertFalse((f.root / last.receipt_relative).exists())
+        self.assertEqual(migration._pending_locations(f.root, {first.object_id: first.remote_key}, record["scope"]), {})

@@ -1002,6 +1002,18 @@ def _location_owned_by_spec(
     )
 
 
+def _require_publishable_location(
+    locations: Sequence[Mapping[str, Any]], plan: ObjectStorageFormalAdoptionPlan, spec: FormalAdoptionSpec,
+) -> None:
+    # Restore requires exactly one official location for this provider and store.
+    # A verified location belonging to this execution is valid on resume.
+    official = [location for location in locations if location.get("provider") == "object_storage"
+                and location.get("availability") == "wom_uploaded"
+                and location.get("provider_kind") == plan.provider_kind and location.get("store_ref") == plan.store_ref]
+    if official and (len(official) != 1 or not _location_owned_by_spec(official[0], plan, spec)):
+        raise _fail("object_storage_adoption_plan_changed")
+
+
 def _load_current_rows(plan: ObjectStorageFormalAdoptionPlan) -> list[dict[str, Any]]:
     rows, _groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
     return rows
@@ -1157,6 +1169,8 @@ def _apply_manifest_batch(
             if current_source != spec.source_token:
                 raise _fail("object_storage_adoption_plan_changed")
             locations = _locations(row)
+            if destination_present:
+                _require_publishable_location(locations, plan, spec)
             owned = [item for item in locations if _location_owned_by_spec(item, plan, spec)]
             if len(owned) > 1:
                 raise _fail("object_storage_adoption_plan_changed")
@@ -1903,6 +1917,11 @@ def _apply_with_store(
         raise _fail("object_storage_adoption_no_writes")
     _require_manifest_index_authority(plan)
     payloads, writer, verifier = _execution_adapters(plan, transport)
+    # The initial planning read precedes the writer lock. A competing plan's
+    # receipt must be caught here even when resuming an old persisted control.
+    for spec in plan.adoption_specs:
+        for row in verifier.groups.get(spec.object_id, ()):
+            _require_publishable_location(_locations(row), plan, spec)
     if migration_attempt is not None:
         from .migration_adoption_batch import load_for_publication
         observed = load_for_publication(plan, transport, migration_attempt)
