@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.75 이관 선택의 원격 위치 등록 이어가기
+
+v0.4.74에서 받은 선택값을 유지하세요. 원격 위치 등록을 진행한 뒤 준비된 사본 수와 바이트를 확인하고 그 묶음만 별도로 정리 승인할 수 있습니다. 확인할 수 없는 항목은 다음 실행에서 다시 확인합니다. 현재 원격 버전과 대조할 보호 증빙이 없는 오브제는 전체 바이트를 새로 읽어야 합니다.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0475-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.75/wom_kit-0.4.75-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.74 전체 이관 장부 검토와 복원 사본 정리
 
 업데이트한 프로젝트 실행기로 전체 장부의 정리 가능 사본과 예상 용량을 확인하고 별도로 승인하세요. 이전 버전에서 복원해 생성 당시 신원을 입증할 수 없는 관리 사본은 PC에 남습니다.

@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Current v0.4.74 candidate: review a full migration ledger and reclaim verified restored copies (letter 193): shared Git review for multiple migration copies and evidence for re-offloading a restored managed copy. [Release scope](releases/v0.4.74.md). Other ongoing requests are not included in this claim.
-Version: v0.4.74 implementation and release scope
+Current v0.4.75 candidate: resume remote location registration for a verified migration selection (letter 194): protected remote byte proofs, item-level registration outcomes and separate approval of eligible physical copies. [Release scope](releases/v0.4.75.md). Other ongoing requests are not included in this claim.
+Version: v0.4.75 implementation and release scope
 
-Status: v0.4.74 candidate: review a full migration ledger and reclaim verified restored copies (letter 193); [release scope](releases/v0.4.74.md).
+Status: v0.4.75 candidate: resume remote location registration for a verified migration selection (letter 194); [release scope](releases/v0.4.75.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04

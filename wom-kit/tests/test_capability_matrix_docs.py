@@ -9,7 +9,7 @@ from wom_kit import __version__
 
 KIT_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = KIT_ROOT.parent
-EXPECTED_CURRENT_VERSION = "0.4.74"
+EXPECTED_CURRENT_VERSION = "0.4.75"
 EXPECTED_CURRENT_TAG = f"v{EXPECTED_CURRENT_VERSION}"
 CURRENT_VERSION = f"v{__version__}"
 CURRENT_RELEASE_NOTE = f"{EXPECTED_CURRENT_TAG}.md"
@@ -19,7 +19,7 @@ CURRENT_WHEEL_URL = (
     f"releases/download/{EXPECTED_CURRENT_TAG}/"
     f"wom_kit-{EXPECTED_CURRENT_VERSION}-py3-none-any.whl"
 )
-CURRENT_RUNTIME_STATUS = f"Status: {CURRENT_VERSION} candidate: review a full migration ledger and reclaim verified restored copies (letter 193)"
+CURRENT_RUNTIME_STATUS = f"Status: {CURRENT_VERSION} candidate: resume remote location registration for a verified migration selection (letter 194)"
 CURRENT_MATRIX_VERSION = f"Version: {CURRENT_VERSION} implementation and release scope"
 MATRIX_PATH = KIT_ROOT / "docs" / "capability-matrix.md"
 PRODUCT_ROADMAP_PATH = KIT_ROOT / "docs" / "product-roadmap.md"
@@ -6226,7 +6226,7 @@ class CapabilityMatrixDocsTests(unittest.TestCase):
                 )
                 root_line = (
                     '$womBootstrapRoot = Join-Path $env:LOCALAPPDATA '
-                    '"WOM\\bootstrap-v0474-$womBootstrapNonce"'
+                    '"WOM\\bootstrap-v0475-$womBootstrapNonce"'
                 )
                 absent_guard = "if (Test-Path -LiteralPath $womBootstrapRoot)"
                 absent_failure = 'throw "WOM bootstrap path must be new."'
@@ -6261,7 +6261,7 @@ class CapabilityMatrixDocsTests(unittest.TestCase):
                 self.assertIn("wom-kit/docs/runtime-skill-install", text)
                 self.assertNotIn(
                     '$womBootstrapRoot = Join-Path $env:LOCALAPPDATA '
-                    '"WOM\\bootstrap-v0474"',
+                    '"WOM\\bootstrap-v0475"',
                     text,
                 )
                 self.assertNotIn(

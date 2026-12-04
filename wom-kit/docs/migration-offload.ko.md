@@ -112,13 +112,75 @@ if ($verified.migration_folder.verified_count -ne 1 -or -not $verified.selection
 
 ### 3. 검증된 사본만 정리한다
 
+#### v0.4.74에서 R2 위치 등록 도중 멈춘 선택 이어가기
+
+v0.4.74에서 이미 받은 전체 장부의 `selection_sha256`을 보관한다. `exact_human_approval_state_unknown`과 `cause_stage=domain_writer`가 함께 나오면 결과 파일에서 `cause_code`도 확인한다. `object_storage_adoption_remote_unavailable`은 위치 등록에 필요한 원격 확인을 마치지 못했다는 뜻이다. 어느 파일이 없어졌는지, PC에서 몇 바이트를 비웠는지는 그 코드만으로 알 수 없다. 실행 중 출력된 `op:sha256:…` 참조로 작업이 종료됐는지 확인한다.
+
+```powershell
+$op = Read-Host '멈춘 작업의 operation_ref'
+& $wom operation-control $archive --operation-ref $op --action status --dry-run --format json
+& $wom operation-control $archive --operation-ref $op --action recovery-plan --dry-run --format json
+```
+
+기존 작업이 종료됐으면 같은 프로젝트를 공식 업데이트로 v0.4.75로 올리고 같은 Windows 사용자로 프로젝트 실행기를 새로 연다. v0.4.74에는 실패한 위치를 제외한 새 선택을 발행하는 기능이 없다. v0.4.75는 **기존 선택값**으로 시작한다. 이때 원래 전체 장부의 `--verify-migration`을 다시 실행할 필요가 없다.
+
+```powershell
+# 1~2단계와 같은 $wom, $archive, $current, $connection을 사용한다.
+& $wom --version
+$saved = Read-Host 'v0.4.74에서 저장한 원격 검증 결과 JSON의 경로'
+$parent = (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).selection_sha256
+if (-not $parent) { throw '이전 검증 결과의 selection_sha256을 확인하세요.' }
+$resume = @('--store-ref', $current, '--apply-migration', $parent)
+$view = & $wom object-storage-offload $archive @resume @connection --prepare-migration-locations --dry-run --format json | ConvertFrom-Json
+$view | Select-Object state, pending_location_count, previous_cleanup
+if (-not $view.ok -or -not $view.plan_sha256) { throw '기존 선택의 위치 등록 미리보기를 확인하세요.' }
+
+# 첫 승인은 현재 R2 위치를 확인하고 WOM에 등록한다. PC 삭제는 0건이다.
+$prepared = & $wom object-storage-offload $archive @resume @connection --prepare-migration-locations --approve --reviewed-by person:operator --expected-manifest-sha256 $view.plan_sha256 --progress --format json | ConvertFrom-Json
+$prepared | Select-Object state, ready_copy_count, ready_bytes, held_copy_count, local_bytes_freed, location_report_sha256
+$prepared.remote_io
+$prepared.held_reasons
+```
+
+`previous_cleanup`에는 이전 정리 기록과 현재 경로를 대조한 결과가 나온다. 준비 단계는 원래 선택에 들어 있던 물리 사본의 파일 신원·내용과 현재 Git·출처·초안 보호 상태를 다시 확인한다. 예전 선택에는 당시에 확인한 원격 버전을 인증할 정보가 없다. 따라서 처음 준비하는 오브제는 전체 내용을 다시 읽어야 할 수 있다. v0.4.75는 정확한 저장소·키에서 전체 SHA-256과 크기가 일치하면 그 결과를 강한 버전 표시와 함께 Windows 사용자 전용 영역에 보관한다. 다음 실행에서는 같은 원격 파일이 여전히 그 버전인지 조건부 요청으로 확인한다. 버전 표시가 바뀌거나 확인 근거가 부족하면 전체를 다시 읽거나 보류한다.
+
+`remote_io.full_get_count`는 전체 읽기 요청 횟수, `full_get_bytes`는 확인 가능한 읽기 바이트, `unmeasured_read_count`는 전송량을 확정할 수 없었던 읽기 횟수다. `conditional_head_count`와 `proof_reuse_count`는 현재 버전 확인 요청과 그 결과로 기존 내용 검사를 재사용한 횟수다. `--progress`로 현재 단계·진행 수·속도·남은 수를 본다. 상세 사유는 보관된 보고서에서 다시 열 수 있다. 보고서의 `item_ref` 한 개를 지정한 경우에만 해당 사본의 로컬 경로가 표시된다.
+
+```powershell
+if ($prepared.location_report_sha256) {
+  $report = @('--migration-location-report', $prepared.location_report_sha256)
+  $details = & $wom object-storage-offload $archive @resume @connection @report --dry-run --format json | ConvertFrom-Json
+  $details.failed_items | Select-Object -First 10
+  # 특정 사본의 실제 경로가 필요할 때 다음 줄을 실행한다.
+  # & $wom object-storage-offload $archive @resume @connection @report --migration-item-ref (Read-Host 'item_ref') --dry-run --format text
+}
+```
+
+`ready_bytes`는 정리할 수 있는 용량이다. 실제 PC 정리는 아래 두 번째 승인에서 일어난다. `ready_selection_sha256`이 없으면 정리할 사본이 없다. 같은 내용이 서로 다른 두 경로에 있으면 사본은 두 개이며, R2 위치 등록 대상 오브제는 한 개다.
+
+```powershell
+if ($prepared.ready_selection_sha256) {
+  $ready = @('--store-ref', $current, '--apply-migration', $prepared.ready_selection_sha256)
+  $preview = & $wom object-storage-offload $archive @ready @connection --dry-run --format json | ConvertFrom-Json
+  $preview | Select-Object planned_object_count, planned_local_bytes_freed, held_count
+  if ($preview.ok -and $preview.planned_object_count -gt 0) {
+    $done = & $wom object-storage-offload $archive @ready @connection --approve --reviewed-by person:operator --expected-manifest-sha256 $prepared.ready_selection_sha256 --progress --format json | ConvertFrom-Json
+    $done | Select-Object state, deleted_count, local_bytes_freed, held_reasons, remote_io
+  }
+}
+```
+
+보류 항목은 PC에 남는다. 연결이 복구되면 위의 `$parent`와 `--prepare-migration-locations --dry-run`부터 이어간다. 이미 정리된 사본은 원래 선택의 파일별 영수증과 현재 경로를 대조해 집계한다. 실제 확보한 바이트는 해당 정리 실행의 `local_bytes_freed`에서 확인한다.
+
+#### 같은 버전에서 방금 검증한 선택 정리하기
+
 ```powershell
 $apply = @('--store-ref', $current, '--apply-migration', $verified.selection_sha256)
 & $wom object-storage-offload $archive @apply @connection --dry-run --format text
 & $wom object-storage-offload $archive @apply @connection --approve --reviewed-by person:operator --expected-manifest-sha256 $verified.selection_sha256 --format text
 ```
 
-현재 R2 위치를 오브제에 등록해야 하는 경우 WOM이 먼저 해당 작업의 승인을 요청한다. 다음 정리 승인은 선택한 이관 사본에 적용된다. 실행 도중 끊겼다면 같은 선택값과 연결로 다시 실행한다. WOM은 파일별 기록을 확인하며, 이미 끝난 위치에 새로 생긴 파일은 보류한다.
+현재 R2 위치를 오브제에 등록해야 하는 경우 WOM이 먼저 해당 작업의 승인을 요청한다. 일부 위치의 등록을 확인할 수 없으면 PC 사본을 그대로 두고 준비된 사본의 새 선택값을 발행한다. 위 절차에 따라 그 선택을 따로 미리 보고 승인한다. 실행 도중 끊겼다면 작업 상태와 결과를 먼저 확인한다. WOM은 파일별 기록을 확인하며, 이미 끝난 위치에 새로 생긴 파일은 보류한다.
 
 ### 4. 같은 zet에서 열거나 한 개만 복원한다
 

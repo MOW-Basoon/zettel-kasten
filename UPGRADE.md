@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.75 Resume registration for a signed migration selection
+
+Keep the selection from v0.4.74. Prepare current remote locations, review the ready copies and their bytes, and approve cleanup for that subset. Unresolved items can be checked again. A fresh whole-object read is required when no protected proof carries a current remote validator.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0475-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.75/wom_kit-0.4.75-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.74 Review a full migration ledger and reclaim a restored managed copy
 
 Use the updated project launcher to review a full ledger, separately approve the verified physical copies, and check reclaimed bytes. A managed copy created by an older restore may stay protected if WOM cannot establish its identity.

@@ -18,7 +18,7 @@ from . import object_storage_restore as restore
 from .exact_operation_manifest import _read_plain_file
 
 _MAX_CONTROL = 1024 * 1024
-_BATCH_CONTROLS = {"batch-selection", "batch-intent", "batch-done"}
+_BATCH_CONTROLS = {"batch-selection", "batch-intent", "batch-done", "location-report"}
 _ERROR = "migration_single_copy_control_unavailable"
 
 
@@ -109,7 +109,7 @@ def save(root, digest, name, document, *, outside=None, key_provider=None):
 def _limit(name):
     # A sealed bulk selection contains many physical files. Per-file journals
     # and the original single-copy controls retain their small read limit.
-    return cleanup.MAX_DOCUMENT + _MAX_CONTROL if name == "batch-selection" else _MAX_CONTROL
+    return cleanup.MAX_DOCUMENT + _MAX_CONTROL if name in {"batch-selection", "location-report"} else _MAX_CONTROL
 
 
 def _save_bound(root, digest, name, document, path, key_provider):

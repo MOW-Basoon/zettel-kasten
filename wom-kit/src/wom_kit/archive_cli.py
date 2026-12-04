@@ -19139,6 +19139,10 @@ def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str
             if reason_code == "object_storage_offload_setup_evidence_missing" else
             ["Repeat --verify-migration from the original folder and compare the new held counts before approving."]
             if reason_code.startswith("migration_adoption_") else
+            ["Use --apply-migration with the original parent selection and --prepare-migration-locations --dry-run. "
+             "Review current Git and R2 registration before separately approving any ready copies."]
+            if reason_code in {"migration_preparation_required", "migration_ready_locations_changed",
+                               "migration_preparation_requires_parent_batch"} else
             ["Use --only with --review-git-copy to inspect the current project, registered Git worktrees, "
              "tracking results and any scope gaps. Add known extra worktrees with --related-git-worktree."]
             if reason_code.startswith("migration_git_review_") else None
@@ -19170,6 +19174,12 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
     migration_inputs = [getattr(args, key, None) for key in
                         ("migration_root", "migration_ledger", "migration_key_map", "registered_store_ref")]
     verify_migration = bool(getattr(args, "verify_migration", False))
+    prepare_locations = bool(getattr(args, "prepare_migration_locations", False))
+    location_report = getattr(args, "migration_location_report", None)
+    if ((prepare_locations or location_report) and not getattr(args, "apply_migration", None)
+            or location_report and (prepare_locations or not args.dry_run)
+            or getattr(args, "migration_item_ref", None) and not location_report):
+        return _object_storage_offload_cli_error(args, "migration_scope_invalid")
     review_copy = getattr(args, "review_git_copy", None)
     related = getattr(args, "related_git_worktree", None) or ()
     complete = getattr(args, "affirm_git_scope_complete", False)
@@ -19192,7 +19202,8 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
             factory = _object_storage_live_transport_factory(args,
                 invalid=lambda: migration_offload.MigrationOffloadError("migration_connection_invalid"),
                 unavailable=lambda: migration_offload.MigrationOffloadError("migration_credentials_unavailable"))
-            return migration_offload.cleanup_selection(Path(args.archive_root), args, factory)
+            progress, _ = _object_storage_restore_progress_hooks(args)
+            return migration_offload.cleanup_selection(Path(args.archive_root), args, factory, progress=progress)
         except (ValueError, OSError, archive_services.ArchiveServiceError, ExactHumanApprovalError,
                 ExactHumanApprovalWindowsError, ExactHumanApprovalWorkflowError, ExactOperationManifestError,
                 object_storage_offload.ObjectStorageOffloadError, object_storage_adoption.ObjectStorageAdoptionError,
@@ -19386,6 +19397,29 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
     if result.get("reviewed_copy"):
         print(f"Selected file in the migration folder: {result['reviewed_copy']}")
         print(f"Selected object ID: {result.get('reviewed_object_id')}")
+    if metrics := result.get("remote_io"):
+        print(f"Whole GETs: {metrics.get('full_get_count', 0)}; completed bytes read: "
+              f"{metrics.get('full_get_bytes', 0)}; reads with unknown byte count: "
+              f"{metrics.get('unmeasured_read_count', 0)}. Reused whole-content proofs: "
+              f"{metrics.get('proof_reuse_count', 0)} ({metrics.get('proof_reuse_bytes', 0)} bytes).")
+    if result.get("schema") == "wom-kit/migration-location-preparation/v1":
+        print(f"R2 location registration: {result['state']}. Local copies deleted: 0. Local bytes freed: 0.")
+        for key in ("pending_location_count", "ready_copy_count", "ready_bytes", "held_copy_count",
+                    "plan_sha256", "ready_selection_sha256", "location_report_sha256", "cause_stage", "cause_code"):
+            if result.get(key) is not None:
+                print(f"{key}: {result[key]}")
+        for reason, count in sorted(result.get("held_reasons", {}).items()):
+            print(f"{reason}: {count}")
+        failures = result.get("failed_items", [])
+        for failure in failures[:20]:
+            print(f"{failure['item_ref']} {failure['stage']} {failure['reason_code']}")
+        if len(failures) > 20:
+            print(f"Showing 20 of {len(failures)} held items. Use --format json for the full list.")
+        for item in result.get("selected_item_copies", []):
+            print(f"{item['object_id']} {item['size']} bytes  {item['path']}")
+        for action in result.get("next_safe_actions", []):
+            print(f"Next: {action}")
+        return
     if report := result.get("git_scope_review"):
         _print_migration_git_scope(report)
     if batch := result.get("git_batch_review"):
@@ -43010,6 +43044,12 @@ def build_parser() -> argparse.ArgumentParser:
     object_storage_offload_parser.add_argument("--apply-migration", metavar="SELECTION_SHA256",
         help="Inspect or apply a signed, fully verified migration selection with the registered --store-ref. "
              "Use --approve with the same --expected-manifest-sha256 and reviewer to remove only the selected copies.")
+    object_storage_offload_parser.add_argument("--prepare-migration-locations", action="store_true",
+        help="Resume R2 location registration from a signed bulk selection. Return a separate ready selection for cleanup.")
+    object_storage_offload_parser.add_argument("--migration-location-report", metavar="REPORT_SHA256",
+        help="Inspect the protected registration report for --apply-migration with --dry-run.")
+    object_storage_offload_parser.add_argument("--migration-item-ref", metavar="ITEM_REF",
+        help="Show the signed local paths for one held item in --migration-location-report.")
     object_storage_offload_parser.add_argument(
         "--provider-kind",
         choices=sorted(archive_services.OBJECT_STORAGE_ALLOWED_PROVIDERS),
