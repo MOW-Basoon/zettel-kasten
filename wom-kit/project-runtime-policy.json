@@ -4,7 +4,7 @@
   "runtime_root": ".zettel-kasten/runtimes/vX.Y.Z",
   "active_version_pin": ".zettel-kasten/installed-version.txt",
   "launcher": ".zettel-kasten/bin/archive.cmd",
-  "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.75.json",
-  "supply_lock_sha256": "sha256:9f485c0d4b383c44028e2a9ce97121d959726fff7968110f68be9b13d92c6109",
+  "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.76b69.json",
+  "supply_lock_sha256": "sha256:da606ee862b3e2161c92d71827a3cf08f04f2d677f82b24b3093e63c04cd59fc",
   "global_path_mutation": false
 }
