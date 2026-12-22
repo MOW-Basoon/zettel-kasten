@@ -79008,6 +79008,21 @@ class ObjetCaptureTests(unittest.TestCase):
             self.assertEqual(code, 1, "unsafe cleanup verdict must exit nonzero")
             self.assertFalse(json.loads(output)["safe_to_cleanup"])
 
+    def test_formally_captured_staged_copy_still_obeys_explicit_deferral(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _, staged = self._captured_sandbox(tmp)
+            deferred = Path(tmp) / "deferred.json"
+            deferred.write_text(json.dumps({"deferred": ["NOTE.TXT"]}), encoding="utf-8-sig")
+            result = archive_services.staged_cleanup_check(root, staged, deferred_path=deferred)
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["safe_to_cleanup"])
+            note = next(row for row in result["files"] if row["path"] == "note.txt")
+            self.assertTrue(note["preserved_bytes_verified"])
+            self.assertEqual(note["status"], "deferred")
+            for name in ("../note.txt", "missing.txt", "/note.txt", "note.txt."):
+                deferred.write_text(json.dumps({"deferred": [name]}), encoding="utf-8")
+                self.assertFalse(archive_services.staged_cleanup_check(root, staged, deferred_path=deferred)["ok"])
+
     def test_staged_cleanup_check_deferred_file_stays_not_safe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             archive_root, digest, staged = self._captured_sandbox(tmp)

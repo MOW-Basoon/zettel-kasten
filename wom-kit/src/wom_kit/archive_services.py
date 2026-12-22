@@ -168028,6 +168028,7 @@ def _staged_cleanup_outer_receipt_links(
     *,
     archive_id: str,
     filename_prefixes: set[str] | None = None,
+    on_valid_item=None,
 ) -> tuple[
     dict[str, set[int]],
     set[str],
@@ -168121,6 +168122,8 @@ def _staged_cleanup_outer_receipt_links(
                 and item.get("blockers") == []
             ):
                 linked.setdefault(object_id, set()).add(int(item["size_bytes"]))
+                if on_valid_item is not None:
+                    on_valid_item(filename, document, item)
             derived = item.get("derived_text")
             if isinstance(derived, dict):
                 derived_text_id = derived.get("derived_text_id")
@@ -168199,16 +168202,23 @@ def staged_cleanup_check(
     if not staged_root.is_dir():
         return _staged_cleanup_abort(archive_id, ["staged_folder_missing"])
 
+    def deferred_key(value: str) -> str:
+        return unicodedata.normalize("NFC", value.replace("\\", "/")).casefold()
+
     deferred: set[str] = set()
     if deferred_path is not None:
         try:
-            deferred_doc = json.loads(Path(deferred_path).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw = Path(deferred_path).read_bytes()
+            deferred_doc = _staged_cleanup_strict_json_object(raw.removeprefix(b"\xef\xbb\xbf"))
+        except OSError:
             return _staged_cleanup_abort(archive_id, ["deferred_list_unreadable"])
         raw_deferred = deferred_doc.get("deferred") if isinstance(deferred_doc, dict) else None
         if not isinstance(raw_deferred, list) or any(not isinstance(value, str) for value in raw_deferred):
             return _staged_cleanup_abort(archive_id, ["deferred_list_invalid"])
-        deferred = {value.replace("\\", "/").strip("/") for value in raw_deferred}
+        deferred = {deferred_key(value) for value in raw_deferred}
+        if any(not part or part in {".", ".."} or part.rstrip(". ") != part or ":" in part or "\x00" in part
+               for value in deferred for part in value.split("/")):
+            return _staged_cleanup_abort(archive_id, ["deferred_list_invalid"])
 
     _progress("manifest", "start")
     if objet_capture_path_chain_blockers(root, "objects/manifests/files.jsonl"):
@@ -168564,6 +168574,9 @@ def staged_cleanup_check(
     )
     if initial_staged_tree_snapshot is None:
         blockers.append("staged_tree_unreadable")
+    if deferred and not deferred.issubset(
+            deferred_key(path.relative_to(staged_root).as_posix()) for path in staged_files):
+        return _staged_cleanup_abort(archive_id, ["deferred_entry_not_found"])
     _progress("staged-walk", f"done; found {len(staged_files)} staged entries")
     total_staged_files = len(staged_files)
     for index, path in enumerate(sorted(staged_files), start=1):
@@ -168687,7 +168700,14 @@ def staged_cleanup_check(
                     size=source_size, heartbeat=lambda: _progress("remote-proof", "verifying"))
                 remote_preserved = remote_result["state"] == "verified_match"
                 bytes_verified = remote_preserved
-        if bytes_verified and record_present and receipt_valid:
+        if deferred_key(relative) in deferred:
+            status = "deferred"
+            preservation_kind = "explicit_deferment"
+            reason_code = "staged_entry_explicitly_deferred"
+            selected_manifest_present = record_present
+            selected_receipt_present = receipt_candidate_present
+            selected_bytes_verified = bytes_verified
+        elif bytes_verified and record_present and receipt_valid:
             status = "preserved"
             preservation_kind = "objet"
             reason_code = ("objet_bytes_manifest_remote_and_receipt_verified" if remote_preserved
@@ -168695,13 +168715,6 @@ def staged_cleanup_check(
             selected_manifest_present = True
             selected_receipt_present = True
             selected_bytes_verified = True
-        elif relative in deferred:
-            status = "deferred"
-            preservation_kind = "explicit_deferment"
-            reason_code = "staged_entry_explicitly_deferred"
-            selected_manifest_present = record_present
-            selected_receipt_present = receipt_candidate_present
-            selected_bytes_verified = bytes_verified
         else:
             derived_evidence = derived_evidence_for_digest(digest)
             if (
@@ -168867,7 +168880,9 @@ def staged_cleanup_check(
             "When source bytes changed during text normalization, preserve the raw staged bytes as an ordinary objet; a deferred entry must remain staged and blocks folder cleanup.",
             "Run archive doctor --strict and resolve any errors before cleanup.",
             "Run wom-kit/tools/check_artifact_hygiene.py and resolve unresolved blockers.",
-            "Cleanup is a manual, human-approved deletion; this tool never deletes.",
+            "This check never deletes. For already captured files with an intact managed copy, preview "
+            "archive activity-cleanup <archive-root> --preserved-staged <same-folder> --dry-run --format json. "
+            "Repeat --deferred with the same list if used. Review that exact selection before approving.",
         ],
         "blockers": blockers,
         "warnings": warnings,

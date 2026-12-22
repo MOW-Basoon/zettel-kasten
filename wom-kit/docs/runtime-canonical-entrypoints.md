@@ -1,7 +1,7 @@
 # Runtime Canonical Entry Points
 
-Current v0.4.76 candidate: resume remaining migration copies after a partial cleanup (letter 195): remaining-copy counts, bounded read retries and private reports for the final remote check. [Release scope](releases/v0.4.76.md). Other ongoing requests are not included in this claim.
-Status: v0.4.76 candidate: resume remaining migration copies after a partial cleanup (letter 195); [release scope](releases/v0.4.76.md).
+Current v0.4.77 candidate: clean up verified staging copies and retain recovery records (letter 196): a sealed staging list, independent retained copies, individual holds and original-path recovery. [Release scope](releases/v0.4.77.md). Other ongoing requests are not included in this claim.
+Status: v0.4.77 candidate: clean up verified staging copies and retain recovery records (letter 196); [release scope](releases/v0.4.77.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 
@@ -384,17 +384,17 @@ environment:
 
 ```powershell
 $womBootstrapNonce = [guid]::NewGuid().ToString("N")
-$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0476-$womBootstrapNonce"
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0477-$womBootstrapNonce"
 if (Test-Path -LiteralPath $womBootstrapRoot) {
   throw "WOM bootstrap path must be new."
 }
 py -3.12 -m venv $womBootstrapRoot
 $womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
-& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.76/wom_kit-0.4.76-py3-none-any.whl"
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.77/wom_kit-0.4.77-py3-none-any.whl"
 & "$womBootstrapRoot\Scripts\archive.exe" --version
 ```
 
-Require exactly `archive 0.4.76` from a new process. This does not update the
+Require exactly `archive 0.4.77` from a new process. This does not update the
 project-local WOM-kit source mirror or change a project pin. Those effects
 require the separate reviewed `project-version-update` plan and native
 approval, or its authenticated same-context resume after interruption.

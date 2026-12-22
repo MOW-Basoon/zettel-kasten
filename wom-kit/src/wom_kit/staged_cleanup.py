@@ -1,0 +1,540 @@
+"""Remove only the exact, already captured staging copies in a sealed preview.
+
+This path never invokes intake, object offload or the remote provider.  The
+managed object is the recovery source.  The optional migration tree is only
+read to identify an additional independent copy; it is never a target.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from contextlib import contextmanager, ExitStack
+import os
+from pathlib import Path
+import tempfile
+
+from . import activity_cleanup as activity
+from . import archive_services as services
+from . import legacy_cleanup_bound_delete as bound
+from . import migration_review_control as control
+from .exact_human_approval import PERMISSION_INTERACTIVE_INTENT_MECHANISM
+from .exact_human_approval_windows import ExactHumanApprovalOperation
+from .exact_operation_manifest import exact_operation_writer_lock
+from .operation_approval_binding import ExactOperationApprovalBinding
+from .operation_cancellation import checkpoint
+from .operation_target_leases import TargetLeases
+
+Error = activity.ActivityCleanupError
+digest = activity.digest
+SCHEMA = "wom-kit/preserved-staged-cleanup/v1"
+_LOCAL_ERRORS = (OSError, ValueError, bound.LegacyCleanupBoundDeleteError)
+
+
+def _require(ok, code):
+    if not ok:
+        raise Error(code)
+
+
+def _evidence(root, folder, resumed_operations=()):
+    from . import staged_cleanup_evidence
+    return staged_cleanup_evidence.build(root, folder, resumed_operations=resumed_operations)
+
+
+def _scope(archive_root, staged):
+    root = services.require_existing_archive_root(archive_root).resolve(strict=True)
+    normalized = services.normalize_archive_relative_path(staged)
+    folder = root / normalized
+    _require(normalized.split("/", 1)[0].casefold() in {"staging", "objets"}
+             and not services.objet_capture_path_chain_blockers(root, normalized)
+             and folder != root and folder.resolve(strict=True).is_relative_to(root),
+             "staged_cleanup_staging_folder_required")
+    return root, activity._safe_path(folder)
+
+
+def _managed(root, oid):
+    _require(services.OBJECT_ID_RE.fullmatch(oid), "staged_cleanup_object_id_invalid")
+    return root / "objects" / "sha256" / oid[7:9] / oid[7:]
+
+
+def _external_copies(folder, root, sizes):
+    copies = defaultdict(list)
+    if folder is None:
+        return copies
+    path = Path(folder)
+    _require(path.is_absolute() and path != Path(path.anchor), "staged_cleanup_migration_folder_required")
+    top = activity._safe_path(path).resolve(strict=True)
+    _require(top.is_dir() and not top.is_relative_to(root) and not root.is_relative_to(top),
+             "staged_cleanup_migration_folder_overlaps")
+    for parent, dirs, files in os.walk(top):
+        checkpoint()
+        current = activity._safe_path(Path(parent))
+        dirs[:] = sorted(name for name in dirs if name.casefold() != ".git"
+                         and not services.objet_capture_path_chain_blockers(top, (current / name).relative_to(top).as_posix()))
+        for name in sorted(files):
+            try:
+                candidate = current / name
+                if candidate.lstat().st_size not in sizes:
+                    continue
+                state = activity.file_state(candidate)
+                copies["sha256:" + state["sha256"]].append({"path": str(candidate), "state": state})
+            except _LOCAL_ERRORS:
+                continue
+    return copies
+
+
+def _snapshot(path, oid):
+    state = activity.file_state(path)
+    _require("sha256:" + state["sha256"] == oid, "staged_cleanup_bytes_changed")
+    return {"path": str(path), "state": state}
+
+
+def _reason(reason):
+    if "draft" in reason or "pending" in reason or "depend" in reason or "link" in reason:
+        return "초안·진행 중인 작업·경로 연결을 확인하고 대기본을 보존하세요."
+    if "migration" in reason:
+        return "이관 폴더의 독립된 사본과 그 내용을 확인한 뒤 새로 미리 보세요."
+    if "lock" in reason or "changed" in reason or "unavailable" in reason:
+        return "사용 중인 파일과 변경 내용을 먼저 확인하고 다시 미리 보세요."
+    return "보존 검사에서 정식 반입 영수증·장부와 로컬 관리본을 확인하세요. 원격에만 있다면 관리본을 먼저 복원하세요."
+
+
+def _hold(number, reason):
+    return {"number": number, "reason_code": reason, "next_safe_action": _reason(reason)}
+
+
+def _select(index, root, folder, row, entry, number, copies, require_migration):
+    path = folder / row["path"]
+    _require(path.is_relative_to(folder) and ".." not in path.parts and ".git" not in
+             {p.casefold() for p in path.relative_to(folder).parts}, "staged_cleanup_unsafe_path")
+    _require(entry["reason_code"] == "objet_bytes_manifest_store_and_receipt_verified"
+             and row["status"] == "preserved", entry["reason_code"])
+    oid = row["object_id"]
+    target = _snapshot(path, oid)
+    size = target["state"]["size"]
+    reason, proof = index.check(path, oid, size)
+    _require(not reason and proof, reason or "staged_cleanup_missing_evidence")
+    managed = _snapshot(_managed(root, oid), oid)
+    other = copies[oid].pop() if copies[oid] else None
+    _require(other or not require_migration, "staged_cleanup_migration_copy_unverified")
+    kept = [managed] + ([other] if other else [])
+    ids = [digest(f["state"]["identity"]) for f in [target, *kept]]
+    _require(len(set(ids)) == len(ids), "staged_cleanup_physical_alias")
+    return {"number": number, "target": target, "kept": kept, "object_id": oid,
+            "evidence": proof, "parent": activity._directory_state(path.parent)}
+
+
+def preview(root, folder, other, progress=None, deferred=None):
+    report = services.staged_cleanup_check(root, folder.relative_to(root).as_posix(),
+                                          progress_callback=progress, deferred_path=deferred)
+    _require(report["ok"] and not report["blockers"], "staged_cleanup_inspection_blocked")
+    pairs = list(zip(report["files"], report["entries"], strict=True))
+    sizes = set()
+    if other:
+        for row, entry in pairs:
+            if row.get("status") == "preserved":
+                try:
+                    sizes.add(activity._safe_path(folder / row["path"]).lstat().st_size)
+                except _LOCAL_ERRORS:
+                    pass
+    copies = _external_copies(other, root, sizes)
+    selected, held = [], []
+    with _evidence(root, folder) as index:
+        for n, (row, entry) in enumerate(pairs, 1):
+            checkpoint()
+            if progress and (n == 1 or n % 25 == 0 or n == len(pairs)):
+                progress("activity-cleanup-hash", "matching retained copies", n, len(pairs))
+            try:
+                selected.append(_select(index, root, folder, row, entry, n, copies, bool(other)))
+            except _LOCAL_ERRORS as exc:
+                held.append(_hold(n, getattr(exc, "code", "staged_cleanup_path_unavailable")))
+        _require(index.unchanged(), "staged_cleanup_evidence_changed")
+    material = {"schema": SCHEMA, "archive_id": services.read_archive_id(root),
+                "root": activity._directory_state(root), "folder": str(folder),
+                "folder_identity": activity._directory_state(folder), "held": held, "items": selected,
+                "migration_checked": bool(other)}
+    sha = digest(material)
+    if selected:
+        control.save(root, sha, "staged-selection", material, outside=root)
+    return material
+
+
+def _public(material):
+    items = material["items"]
+    sha = digest(material) if items else None
+    return {"schema": SCHEMA, "ok": bool(items), "dry_run": True, "deletion_performed": False,
+            "state": "review_required" if items else "no_eligible_staged_copies",
+            "staged_selection_sha256": sha, "plan_sha256": sha,
+            "planned_copy_count": len(items), "held_count": len(material["held"]),
+            "failed_items": material["held"], "planned_local_bytes_freed": sum(_size(i) for i in items),
+            "planned_items": [{"number": i["number"], "bytes": _size(i)} for i in items],
+            "retained": {"managed_copy_count": len(items), "managed_selected_bytes": 0,
+                         "migration_copy_count": len(items) if material["migration_checked"] else None,
+                         "migration_selected_bytes": 0},
+            "restore_source": "verified_managed_object", "restore_destination": "original_staged_path_if_absent",
+            "remote_requests": 0, "planned_remote_bytes": 0,
+            "not_inspected": ["다른 대기 폴더", "PC 전체", "원격 저장소"]
+                             + ([] if material["migration_checked"] else ["이관 폴더"]),
+            "next_safe_actions": ["검토용 목록과 용량을 확인하세요. 승인하면 확인된 대기본만 정리합니다.",
+                                  "복구는 같은 선택값과 --restore-item 번호로 빈 원래 경로에만 가능합니다."]}
+
+
+def _size(item):
+    return item["target"]["state"]["size"]
+
+
+def _load(root, folder, sha):
+    _require(sha, "staged_cleanup_selection_required")
+    material = control.read(root, sha, "staged-selection")
+    _require(material["schema"] == SCHEMA and digest(material) == sha
+             and services.read_archive_id(root) == material["archive_id"]
+             and material["root"] == activity._directory_state(root)
+             and str(folder) == material["folder"]
+             and activity._directory_state(folder) == material["folder_identity"],
+             "staged_cleanup_selection_changed")
+    return material
+
+
+@contextmanager
+def _retain(record):
+    """Keep the independent bytes readable but deny write/delete through disposition."""
+    path, state = activity._safe_path(Path(record["path"])), record["state"]
+    api = bound._windows_api()
+    handle = api.create_file(bound._windows_extended_path(path), api.GENERIC_READ | api.FILE_READ_ATTRIBUTES,
+                             api.FILE_SHARE_READ, None, api.OPEN_EXISTING, api.FILE_FLAG_OPEN_REPARSE_POINT, None)
+    handle = handle if isinstance(handle, int) else getattr(handle, "value", None)
+    _require(handle not in {None, api.invalid_handle}, "staged_cleanup_retained_copy_locked")
+    try:
+        approved = bound._approved_file(state)
+        bound._validate_windows_named_file(path, approved)
+        bound._windows_digest_handle(handle, approved, expected_link_count=1)
+        yield
+    finally:
+        bound._windows_close(handle)
+
+
+def _slot(sha, item):
+    return digest([SCHEMA, sha, item["number"], item["target"]])
+
+
+def _read(root, key, kind):
+    return control.read(root, key, "staged-" + kind, optional=True)
+
+
+def _save(root, key, kind, row):
+    control.save(root, key, "staged-" + kind, row, outside=root)
+
+
+def _done(root, sha, item):
+    row = _read(root, _slot(sha, item), "done")
+    _require(row is None or row == {"selection": sha, "number": item["number"], "bytes": _size(item)},
+             "staged_cleanup_receipt_invalid")
+    return bool(row)
+
+
+def _absent(path):
+    try:
+        path.lstat()
+        return False
+    except FileNotFoundError:
+        return True
+
+
+def _location(folder, item):
+    path = Path(item["target"]["path"])
+    _require(path != folder and path.is_relative_to(folder) and ".." not in path.parts and
+             activity._directory_state(path.parent) == item["parent"], "staged_cleanup_parent_changed")
+    return path
+
+
+def binding(approval):
+    restore = approval["schema"] != SCHEMA
+    return ExactOperationApprovalBinding(
+        operation=ExactHumanApprovalOperation.activity_cleanup, plan_sha256=digest(approval),
+        target_binding_sha256=digest(approval if restore else [SCHEMA, approval["items"]]),
+        warning_codes=(), review_binding_codes=(("activity_cleanup_restore_new_file",) if restore else
+            ("activity_cleanup_exact_files", "staged_copies_only")))
+
+
+def _guard(root, approval, claim, reviewer):
+    expected = binding(approval)
+    context = expected.context(archive_id=services.read_archive_id(root), reviewer_claim=reviewer)
+    services._require_exact_human_operation_approval(
+        root, expected, reviewer_claim=reviewer, expected_plan_sha256=expected.plan_sha256,
+        expected_target_binding_sha256=expected.target_binding_sha256, claim=claim)
+
+    def verify():
+        claim.assert_ready_for_context(context)
+        if claim.public_summary().get("approval_mechanism") == PERMISSION_INTERACTIVE_INTENT_MECHANISM:
+            from .exact_human_approval_workflow import _resolved_session_permission, _UNSET_SESSION_PERMISSION
+            grant, _ = _resolved_session_permission(root, _UNSET_SESSION_PERMISSION, context)
+            _require(grant is not None, "activity_cleanup_session_permission_expired")
+    verify()
+    return verify
+
+
+def _remove(root, folder, item, index, sha, authorize, lease):
+    path = _location(folder, item)
+    _require(not _absent(path), "staged_cleanup_absent_without_done")
+    target = item["target"]["state"]
+    _require(activity.file_state(path) == target, "staged_cleanup_target_changed")
+    reason, current = index.check(path, item["object_id"], target["size"])
+    _require(not reason and current == item["evidence"], reason or "staged_cleanup_evidence_changed")
+    with ExitStack() as stack:
+        for retained in item["kept"]:
+            stack.enter_context(_retain(retained))
+
+        def revalidate():
+            authorize()
+            lease.verify_held()
+            _require(index.unchanged(), "staged_cleanup_evidence_changed")
+            _location(folder, item)
+            for record in item["kept"]:
+                bound._validate_windows_named_file(activity._safe_path(Path(record["path"])),
+                                                   bound._approved_file(record["state"]))
+
+        revalidate()
+        journal = {"selection": sha, "number": item["number"], "bytes": target["size"]}
+        key = _slot(sha, item)
+        _save(root, key, "intent", journal)
+        bound._delete_exact_approved_file(folder, path, target, revalidate_deletion=revalidate)
+        _require(_absent(path), "staged_cleanup_delete_not_confirmed")
+        _save(root, key, "done", journal)
+
+
+def _observed_hold(exc):
+    code = getattr(exc, "code", "")
+    if code.startswith("legacy_cleanup_") or isinstance(exc, PermissionError):
+        code = "staged_cleanup_locked_or_changed"
+    return code or "staged_cleanup_path_unavailable"
+
+
+def _operations(root, approval):
+    """Exclude only prior journals of this authenticated, still-started approval."""
+    from .operation_cancellation import ACTIVE
+    active = ACTIVE.get()
+    prior = []
+    while True:
+        key = digest([SCHEMA, "operation", approval, len(prior)])
+        old = _read(root, key, "operation")
+        if old is None:
+            if active is not None:
+                log = active[0]
+                current = [log.operation_ref, log.run_id, log.control_digest]
+                _save(root, key, "operation", {"operation": current})
+                _bind_operation(root, approval, current, key)
+            return tuple(prior)
+        triple = old.get("operation")
+        _require(type(triple) is list and len(triple) == 3 and all(isinstance(v, str) and v for v in triple),
+                 "staged_cleanup_operation_unverified")
+        _bind_operation(root, approval, triple, key)
+        prior.append(tuple(triple))
+
+
+def _bind_operation(root, approval, triple, forward_key):
+    # Establish both directions before changing a copy. An interrupted run
+    # becomes resolved only when the matching sealed terminal result exists.
+    key = digest([SCHEMA, "recovered", triple])
+    _save(root, key, "recovered", {"operation": triple, "selection": approval["plan"],
+                                  "forward_key": forward_key, "approval": digest(approval)})
+
+
+def recovered(root, binding):
+    """An abandoned run is superseded only by its own signed terminal receipt."""
+    key = digest([SCHEMA, "recovered", binding])
+    record = _read(root, key, "recovered")
+    if not record or record["operation"] != list(binding):
+        return False
+    sha = record["selection"]
+    result = _read(root, sha, "result")
+    return bool(result and result.get("staged_selection_sha256") == sha
+                and record["approval"] == digest(_read(root, sha, "approval"))
+                and _read(root, record["forward_key"], "operation") == {"operation": list(binding)})
+
+
+def _execute(root, material, reviewer, claim, progress):
+    folder = Path(material["folder"])
+    authorize = _guard(root, material, claim, reviewer)
+    sha = digest(material)
+    _require(not _read(root, sha, "result"), "staged_cleanup_already_finished")
+    approval = {"plan": sha, "approval_id": claim.public_summary()["approval_id"]}
+    _save(root, sha, "approval", approval)
+    resumed = _operations(root, approval)
+    deleted = freed = prior = prior_bytes = 0
+    failed = list(material["held"])
+    items = material["items"]
+    with _evidence(root, folder, resumed) as index:
+        for count, item in enumerate(items, 1):
+            checkpoint()
+            if progress and (count == 1 or count % 25 == 0 or count == len(items)):
+                progress("activity-cleanup-items", "rechecking approved staged copies", count, len(items))
+            number = item["number"]
+            if _done(root, sha, item):
+                try:
+                    _require(_absent(_location(folder, item)), "staged_cleanup_replacement_retained")
+                except _LOCAL_ERRORS as exc:
+                    failed.append(_hold(number, _observed_hold(exc)))
+                else:
+                    prior += 1
+                    prior_bytes += _size(item)
+                continue
+            authorize()
+            with (TargetLeases(root, [("object", item["object_id"]), ("file", item["target"]["path"])],
+                               heartbeat=checkpoint) as lease,
+                  exact_operation_writer_lock(root, heartbeat=checkpoint)):
+                try:
+                    _require(activity._directory_state(folder) == material["folder_identity"],
+                             "staged_cleanup_folder_changed")
+                    _remove(root, folder, item, index, sha, authorize, lease)
+                except _LOCAL_ERRORS as exc:
+                    # A missing name after intent without a completion is never
+                    # credited as deletion or permission to remove a replacement.
+                    failed.append(_hold(number, _observed_hold(exc)))
+                else:
+                    deleted += 1
+                    freed += _size(item)
+    result = {"schema": SCHEMA, "staged_selection_sha256": sha, "ok": not failed,
+              "state": "review_required" if failed else "complete", "dry_run": False,
+              "deletion_performed": bool(deleted), "deleted_count": deleted,
+              "local_bytes_freed": freed, "previously_completed_count": prior,
+              "completed_count": deleted + prior, "completed_bytes": freed + prior_bytes,
+              "held_count": len(failed), "failed_items": failed,
+              "held_reasons": dict(Counter(i["reason_code"] for i in failed)),
+              "remote_requests": 0, "managed_deleted_count": 0, "migration_deleted_count": 0,
+              "not_inspected": _public(material)["not_inspected"]}
+    _save(root, sha, "result", result)
+    return {**result, "receipt_sha256": digest(result)}
+
+
+def _review(root, material):
+    sha = digest(material)
+    record = _read(root, sha, "result")
+    if not record:
+        count = sum(_done(root, sha, item) for item in material["items"])
+        started = bool(_read(root, sha, "approval"))
+        return {"schema": SCHEMA, "ok": True, "state": "in_progress_or_interrupted" if started else "not_started",
+                "next_safe_actions": (["기존 실행이 종료됐는지 먼저 확인하세요. 중단된 승인만 이어가세요."] if started else []),
+                "staged_selection_sha256": sha, "recorded_completed_count": count,
+                "unconfirmed_count": len(material["items"]) - count, "held_count": len(material["held"]),
+                "deletion_performed": False, "deleted_count": 0, "local_bytes_freed": 0}
+    return {**record, "report_only": True, "receipt_sha256": digest(record),
+            "recorded_deleted_count": record["deleted_count"], "recorded_local_bytes_freed": record["local_bytes_freed"],
+            "deleted_count": 0, "local_bytes_freed": 0, "deletion_performed": False}
+
+
+def _recovery(root, material, number):
+    item = next((row for row in material["items"] if row["number"] == number), None)
+    sha = digest(material)
+    if item and not _done(root, sha, item) and _read(root, _slot(sha, item), "intent"):
+        raise Error("staged_cleanup_intent_without_confirmed_completion")
+    _require(item and _done(root, sha, item), "staged_cleanup_no_done_receipt")
+    path = _location(Path(material["folder"]), item)
+    _require(_absent(path), "staged_cleanup_destination_occupied")
+    managed = _snapshot(_managed(root, item["object_id"]), item["object_id"])
+    return {"schema": SCHEMA + "/restore", "selection": sha, "item": item,
+            "source": managed, "destination": str(path)}
+
+
+def _restore(root, material, recovery, reviewer, claim):
+    from .object_storage_restore import _atomic_move_file_no_replace
+    from shutil import copyfileobj
+    authorize = _guard(root, recovery, claim, reviewer)
+    item = recovery["item"]
+    path = Path(recovery["destination"])
+    with (TargetLeases(root, [("object", item["object_id"]), ("file", str(path))]) as leases,
+          exact_operation_writer_lock(root, heartbeat=checkpoint),
+          services._activity_group_bound_directory_chain(root, path.parent),
+          _retain(recovery["source"])):
+        _require(_recovery(root, material, item["number"]) == recovery, "staged_cleanup_restore_changed")
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".wom-recover-")
+        temporary = Path(name)
+        # Preserve a failed partial for diagnosis. Never unlink a name that
+        # could since have been taken by a different file.
+        with os.fdopen(fd, "wb") as out, Path(recovery["source"]["path"]).open("rb") as inp:
+            copyfileobj(inp, out, length=1024 * 1024)
+            out.flush()
+            os.fsync(out.fileno())
+        state = _snapshot(temporary, item["object_id"])["state"]
+        from .activity_cleanup_streams import inventory
+        _require(not inventory(temporary, state), "staged_cleanup_restore_unverified")
+        authorize()
+        leases.verify_held()
+        _require(_location(Path(material["folder"]), item) == path and _absent(path),
+                 "staged_cleanup_destination_occupied")
+        _atomic_move_file_no_replace(temporary, path)
+        _require(activity.file_state(path) == state and not inventory(path, state),
+                 "staged_cleanup_restore_unverified")
+    result = {"ok": True, "state": "restored", "restored_count": 1, "restored_bytes": _size(item),
+              "number": item["number"], "staged_selection_sha256": recovery["selection"],
+              "deletion_performed": False, "remote_requests": 0}
+    _save(root, digest(recovery), "restored", result)
+    return result
+
+
+def run(args, progress, approve):
+    from .exact_human_approval_workflow import _resume_exact_human_approved_write_core
+    _require(os.name == "nt", "staged_cleanup_windows_required")
+    _require(not any((args.reconcile, args.rebind_access_key_id_ref is not None,
+                      args.rebind_secret_access_key_ref is not None, args.destination is not None)),
+             "staged_cleanup_incompatible_arguments")
+    root, folder = _scope(args.archive_root, args.preserved_staged)
+    restore = args.restore_item is not None
+    if args.dry_run and not restore:
+        _require(not args.expected_plan_sha256 and not args.staged_selection_sha256,
+                 "staged_cleanup_fresh_preview_required")
+        material = preview(root, folder, args.retained_migration_folder, progress, args.deferred)
+        view = _public(material)
+        if args.private_plan_output:
+            activity.write_private_plan({"root": root, "material": material}, args.private_plan_output)
+            view["private_plan_written"] = True
+        return view
+    _require(not args.retained_migration_folder and not args.private_plan_output and not args.deferred,
+             "staged_cleanup_preview_only_options")
+    _require(restore == bool(args.staged_selection_sha256), "staged_cleanup_restore_selection_required")
+    sha = args.staged_selection_sha256 if restore else args.expected_plan_sha256
+    material = _load(root, folder, sha)
+    _require(not restore or args.dry_run or args.approve, "staged_cleanup_restore_mode_invalid")
+    if args.status or (not restore and _read(root, sha, "result")):
+        return _review(root, material)
+    request = _recovery(root, material, args.restore_item) if restore else material
+    expected = binding(request)
+    if args.dry_run:
+        return {"ok": True, "dry_run": True, "plan_sha256": expected.plan_sha256,
+                "destination": "original_staged_path_if_absent", "number": args.restore_item,
+                "restore_bytes": _size(request["item"]), "remote_requests": 0, "deletion_performed": False}
+    _require(args.expected_plan_sha256 == expected.plan_sha256, "staged_cleanup_plan_changed")
+    reviewer = services.safe_foreign_quarantine_actor_id(args.reviewed_by)
+    _require(reviewer, "activity_cleanup_reviewer_required")
+    context = expected.context(archive_id=material["archive_id"], reviewer_claim=reviewer)
+
+    def write(claim):
+        if restore:
+            return _restore(root, material, request, reviewer, claim)
+        return _execute(root, material, reviewer, claim, progress)
+
+    def with_preview():
+        from .target_collection_preview import TargetCollectionItem, TargetCollectionPreview
+        items = [request["item"]] if restore else request["items"]
+        total = sum(_size(item) for item in items)
+        action = "빈 원래 위치에 복원" if restore else "대기본만 정리"
+        collection = TargetCollectionPreview(items=tuple(
+            TargetCollectionItem(identity_sha256=digest(item), kind="staged_copy",
+                title=(f'{action}  {item["number"]}번  {_size(item):,}바이트  전체 {total:,}바이트  '
+                       + Path(item["target"]["path"]).name),
+                filename=Path(item["target"]["path"]).name) for item in items))
+
+        def observe():
+            sealed = _load(root, folder, sha)
+            current = _recovery(root, sealed, args.restore_item) if restore else sealed
+            return binding(current).target_binding_sha256
+
+        return approve(root, context, write, target_collection=collection, observe_target_binding=observe)
+
+    if restore:
+        return with_preview()
+    saved = _read(root, sha, "approval")
+    if args.resume:
+        _require(saved and saved["plan"] == sha, "staged_cleanup_resume_approval_missing")
+        return _resume_exact_human_approved_write_core(
+            root, context, saved["approval_id"],
+            lambda claim: saved == _read(root, sha, "approval") and _load(root, folder, sha) == material, write)
+    _require(not saved, "staged_cleanup_resume_required")
+    return with_preview()
