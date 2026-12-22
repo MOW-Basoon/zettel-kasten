@@ -2975,13 +2975,18 @@ class Doctor:
         # Directory size is not stable across Windows stat APIs, but its
         # volume/file id is.  Bind the unforgeable identity plus metadata used
         # to notice ordinary concurrent directory changes.
+        attributes = int(getattr(value, "st_file_attributes", 0))
+        if stat.S_ISDIR(value.st_mode) and attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+            # Windows can report this extra bit on an empty directory only
+            # while it has no open handle (CPython #126253).
+            attributes &= ~0x10000000
         return (
             int(value.st_dev),
             int(getattr(value, "st_ino", 0) or 0),
             int(value.st_mode),
             int(getattr(value, "st_mtime_ns", 0)),
             int(getattr(value, "st_ctime_ns", 0)),
-            int(getattr(value, "st_file_attributes", 0)),
+            attributes,
         )
 
     @classmethod

@@ -3313,6 +3313,41 @@ class DoctorStableFileHashTests(unittest.TestCase):
                     doctor.archive_root.rmdir()
                     saved_root.rename(doctor.archive_root)
 
+    def test_inventory_ignores_only_windows_empty_directory_handle_bit(self) -> None:
+        directory = stat.FILE_ATTRIBUTE_DIRECTORY
+        transient = 0x10000000
+        fields = dict(
+            st_dev=1,
+            st_ino=2,
+            st_mode=stat.S_IFDIR | 0o755,
+            st_mtime_ns=3,
+            st_ctime_ns=4,
+            st_file_attributes=directory,
+        )
+
+        def identity(**changes: int) -> tuple[int, ...]:
+            return archive_cli.Doctor._inventory_directory_identity(
+                mock.Mock(**(fields | changes))
+            )
+
+        held = identity()
+        queued = identity(st_file_attributes=directory | transient)
+        self.assertEqual(queued, held)
+        for name, value in fields.items():
+            if name != "st_file_attributes":
+                with self.subTest(field=name):
+                    self.assertNotEqual(queued, identity(**{name: value + 1}))
+        for flag in (stat.FILE_ATTRIBUTE_ARCHIVE, stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            with self.subTest(flag=flag):
+                self.assertNotEqual(queued, identity(st_file_attributes=directory | flag))
+
+        for mode, flags in ((stat.S_IFREG, directory), (stat.S_IFDIR, 0)):
+            with self.subTest(mode=mode, flags=flags):
+                self.assertNotEqual(
+                    identity(st_mode=mode, st_file_attributes=flags),
+                    identity(st_mode=mode, st_file_attributes=flags | transient),
+                )
+
     @unittest.skipUnless(os.name == "nt", "Windows replacement regression")
     def test_inventory_rejects_same_path_directory_replacement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
