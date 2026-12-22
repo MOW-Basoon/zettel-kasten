@@ -1,6 +1,6 @@
 """WOM-kit package for local-first zet archives."""
 
-__version__ = "0.4.77"
+__version__ = "0.4.78b71"
 
 from ._unicode_runtime import register_unicode_finder as _register_unicode_finder
 
