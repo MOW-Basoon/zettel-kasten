@@ -19142,7 +19142,7 @@ def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str
             ["Use --apply-migration with the original parent selection and --prepare-migration-locations --dry-run. "
              "Review current Git and R2 registration before separately approving any ready copies."]
             if reason_code in {"migration_preparation_required", "migration_ready_locations_changed",
-                               "migration_preparation_requires_parent_batch"} else
+                               "migration_preparation_requires_parent_batch", "migration_ready_selection_invalid"} else
             ["Use --only with --review-git-copy to inspect the current project, registered Git worktrees, "
              "tracking results and any scope gaps. Add known extra worktrees with --related-git-worktree."]
             if reason_code.startswith("migration_git_review_") else None
@@ -19176,9 +19176,11 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
     verify_migration = bool(getattr(args, "verify_migration", False))
     prepare_locations = bool(getattr(args, "prepare_migration_locations", False))
     location_report = getattr(args, "migration_location_report", None)
+    previous_ready = getattr(args, "previous_ready_selection_sha256", None)
     if ((prepare_locations or location_report) and not getattr(args, "apply_migration", None)
             or location_report and (prepare_locations or not args.dry_run)
-            or getattr(args, "migration_item_ref", None) and not location_report):
+            or previous_ready is not None and (not previous_ready or not prepare_locations or not args.dry_run)
+            or getattr(args, "migration_item_ref", None) and not (location_report or previous_ready)):
         return _object_storage_offload_cli_error(args, "migration_scope_invalid")
     review_copy = getattr(args, "review_git_copy", None)
     related = getattr(args, "related_git_worktree", None) or ()
@@ -19390,14 +19392,59 @@ def _print_migration_git_scope(report, stream=None):
     print("Outside the current Git review: " + ", ".join(report["limits"]), file=stream)
 
 
+def _print_migration_failures(result):
+    failures = result.get("failed_items", [])
+    for failure in failures[:20]:
+        detail = [failure["item_ref"], failure["stage"], failure["reason_code"]]
+        if failure.get("provider_reason"):
+            detail.append(failure["provider_reason"])
+        if failure.get("http_status"):
+            detail.append(f"HTTP {failure['http_status']}")
+        if failure.get("cause_detail"):
+            detail.append(failure["cause_detail"])
+        if failure.get("next_safe_action"):
+            detail.append(failure["next_safe_action"])
+        print(" ".join(detail))
+    if len(failures) > 20:
+        print(f"Showing 20 of {len(failures)} held items. Use --format json for the full list.")
+    for item in result.get("selected_item_copies", []):
+        print(f"{item['object_id']} {item['size']} bytes  {item['path']}")
+
+
 def print_object_storage_offload_result(result: dict[str, Any], output_format: str) -> None:
     if output_format == "json":
         print_json(result)
         return
+    if summary := result.get("cleanup_summary"):
+        print(f"PC {summary['completed_copy_count']:,}개 정리 완료 / {summary['remaining_copy_count']:,}개 남음 "
+              f"(준비 중 {summary['preparation_held_count']:,}개 + 삭제 직전 {summary['cleanup_held_count']:,}개)")
+        if result.get("report_only"):
+            print(f"기록된 실행에서 정리한 사본 {result['recorded_deleted_count']:,}개, "
+                  f"{result['recorded_local_bytes_freed']:,}바이트. 이번 조회에서 삭제한 사본은 0개입니다.")
+        else:
+            print(f"이번 실행에서 정리한 사본 {result['deleted_count']:,}개, {result['local_bytes_freed']:,}바이트")
+        print(f"parent_selection_sha256: {result['parent_selection_sha256']}")
+        if result.get("location_report_sha256"):
+            print(f"location_report_sha256: {result['location_report_sha256']}")
+        if result.get("report_save_error"):
+            print("보류 보고서를 별도로 저장할 수 없습니다. 이번 실행의 결과 파일을 보관하세요.")
+    if summary := result.get("resume_summary"):
+        reads = summary["full_read_object_count"]
+        print(f"기존 정리 완료 {summary['completed_copy_count']:,}개 / 다시 확인할 사본 {summary['recheck_copy_count']:,}개 "
+              f"/ 로컬 보류 {summary['locally_held_copy_count']:,}개")
+        print(f"원격 원본 {summary['recheck_object_count']:,}개 중 전체 읽기 필요 "
+              + ("여부는 확인 전입니다." if reads is None else f"{reads}개"))
+        if "previous_ready_remaining_count" in summary:
+            print(f"이전 준비 목록 밖 {summary['outside_previous_ready_count']:,}개 / "
+                  f"이전 준비 목록에 남은 사본 {summary['previous_ready_remaining_count']:,}개")
+            if summary["previous_failure_detail"]:
+                print("이전 선택 기록만으로는 개별 실패 원인 확인 불가")
     if result.get("reviewed_copy"):
         print(f"Selected file in the migration folder: {result['reviewed_copy']}")
         print(f"Selected object ID: {result.get('reviewed_object_id')}")
     if metrics := result.get("remote_io"):
+        if metrics.get("read_retry_count"):
+            print(f"일시 오류로 다시 시도한 읽기 요청 {metrics['read_retry_count']:,}회")
         print(f"Whole GETs: {metrics.get('full_get_count', 0)}; completed bytes read: "
               f"{metrics.get('full_get_bytes', 0)}; reads with unknown byte count: "
               f"{metrics.get('unmeasured_read_count', 0)}. Reused whole-content proofs: "
@@ -19410,13 +19457,7 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
                 print(f"{key}: {result[key]}")
         for reason, count in sorted(result.get("held_reasons", {}).items()):
             print(f"{reason}: {count}")
-        failures = result.get("failed_items", [])
-        for failure in failures[:20]:
-            print(f"{failure['item_ref']} {failure['stage']} {failure['reason_code']}")
-        if len(failures) > 20:
-            print(f"Showing 20 of {len(failures)} held items. Use --format json for the full list.")
-        for item in result.get("selected_item_copies", []):
-            print(f"{item['object_id']} {item['size']} bytes  {item['path']}")
+        _print_migration_failures(result)
         for action in result.get("next_safe_actions", []):
             print(f"Next: {action}")
         return
@@ -19463,9 +19504,11 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
             print(f"Next: {action}")
         return
     if result.get("schema") == "wom-kit/migration-offload-cleanup/v1":
-        print(f"Migration folder: {result.get('planned_object_count', result.get('deleted_count', 0))} copies, "
-              f"{result.get('planned_local_bytes_freed', result.get('local_bytes_freed', 0))} bytes "
-              + ("selected." if result.get("dry_run") else "removed."))
+        _print_migration_failures(result)
+        if not result.get("cleanup_summary"):
+            print(f"Migration folder: {result.get('planned_object_count', result.get('deleted_count', 0))} copies, "
+                  f"{result.get('planned_local_bytes_freed', result.get('local_bytes_freed', 0))} bytes "
+                  + ("selected." if result.get("dry_run") else "removed."))
         print("Selected from managed storage: 0 bytes.")
         for reason, count in sorted(result.get("held_reasons", {}).items()):
             print(f"{reason}: {count}")
@@ -43046,10 +43089,12 @@ def build_parser() -> argparse.ArgumentParser:
              "Use --approve with the same --expected-manifest-sha256 and reviewer to remove only the selected copies.")
     object_storage_offload_parser.add_argument("--prepare-migration-locations", action="store_true",
         help="Resume R2 location registration from a signed bulk selection. Return a separate ready selection for cleanup.")
+    object_storage_offload_parser.add_argument("--previous-ready-selection-sha256", metavar="READY_SHA256",
+        help="Compare a previous signed ready subset with the original --prepare-migration-locations --dry-run.")
     object_storage_offload_parser.add_argument("--migration-location-report", metavar="REPORT_SHA256",
         help="Inspect the protected registration report for --apply-migration with --dry-run.")
     object_storage_offload_parser.add_argument("--migration-item-ref", metavar="ITEM_REF",
-        help="Show the signed local paths for one held item in --migration-location-report.")
+        help="Show one item's signed paths with --migration-location-report or --previous-ready-selection-sha256.")
     object_storage_offload_parser.add_argument(
         "--provider-kind",
         choices=sorted(archive_services.OBJECT_STORAGE_ALLOWED_PROVIDERS),

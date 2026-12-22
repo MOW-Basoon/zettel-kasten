@@ -119574,6 +119574,8 @@ def wom_kit_project_update_blocker_codes(
             if blocker == WOM_KIT_PROJECT_UPDATE_MATERIALIZATION_BLOCKER
             else WOM_KIT_PROJECT_UPDATE_SOURCE_DRIFT_BLOCKER_CODE
             if blocker == WOM_KIT_PROJECT_UPDATE_SOURCE_DRIFT_BLOCKER
+            else project_runtime.REPOSITORY_RATE_LIMITED
+            if blocker == project_runtime.REPOSITORY_RATE_LIMITED
             else "project_version_update_blocked"
         )
         if code not in codes:
@@ -140635,7 +140637,15 @@ def _wom_kit_project_version_update_legacy_core_generator(
             for spec in pin_specs
         ]
         restart_required = status == "updated_restart_required"
-        if status == "blocked":
+        if (
+            (status == "blocked" and project_runtime.REPOSITORY_RATE_LIMITED in blockers)
+            or (
+                status == "ready_to_fetch_on_approve"
+                and project_runtime_bootstrap_summary.get("reason_code") == project_runtime.REPOSITORY_RATE_LIMITED
+            )
+        ):
+            next_actions = list(project_runtime.REPOSITORY_RATE_LIMIT_ACTIONS)
+        elif status == "blocked":
             next_actions = (
                 [
                     "Reinstall the updater bootstrap from the exact public release URL (pip install https://github.com/mow-coding/zettel-kasten/releases/download/<tag>/<wheel>); a bootstrap installed from a local wheel file is not the verified public wheel.",
@@ -140686,6 +140696,10 @@ def _wom_kit_project_version_update_legacy_core_generator(
                     else "Review the generic failure or interruption stage, then rerun the dry-run before another approval."
                 ),
             ]
+            if project_runtime.REPOSITORY_RATE_LIMITED in blockers:
+                next_actions.insert(0, project_runtime.REPOSITORY_RATE_LIMIT_MESSAGE)
+                if status in {"failed_rollback_incomplete", "interrupted_rollback_incomplete"}:
+                    next_actions.insert(1, "업데이트 잠금을 보존하고 다시 시도하기 전에 복구 계획을 확인하세요.")
         elif status == "no_change":
             next_actions = ["Start a new process and run archive version <project-or-archive-root> --format json."]
         elif restart_required:
@@ -141872,6 +141886,8 @@ def _wom_kit_project_version_update_legacy_core_generator(
                     rollback["prepared_runtime_bundle_removed"] = False
                     preserve_lock = True
                     blockers.append(str(failure))
+                    if failure.repository_rate_limited:
+                        blockers.append(project_runtime.REPOSITORY_RATE_LIMITED)
                     raise
                 except project_runtime.ProjectRuntimeError as failure:
                     blockers.append(str(failure))
@@ -148116,12 +148132,26 @@ def _default_urllib_sender() -> Callable[..., dict[str, Any]]:
                 "body_truncated": truncated,
                 "body_complete": body_complete,
             }
-        except (urllib.error.URLError, OSError, _http_client.HTTPException):
-            # Socket reset / timeout / DNS: a retryable transport condition. No
-            # body, no message text — only a scalar signal for classification.
-            return {"status": 0, "headers": {}, "body": b"", "transport_error": True}
+        except (urllib.error.URLError, OSError, _http_client.HTTPException) as error:
+            # No provider message, partial bytes or request data leave the sender.
+            from .remote_preservation_proof import transient_read_exception
+            return {"status": 0, "headers": {}, "body": b"", "transport_error": True,
+                    "read_retryable": transient_read_exception(error)}
 
     return _send
+
+
+def _object_storage_read_retry_hints(response: dict[str, Any]) -> dict[str, Any]:
+    """Expose a bounded wait only. Never shorten a long or unparsed server delay."""
+    if response.get("read_retryable") is False:
+        return {"read_retryable": False}
+    headers = response.get("headers")
+    if not isinstance(headers, dict) or "retry-after" not in headers:
+        return {}
+    raw = headers["retry-after"]
+    if isinstance(raw, str) and raw.strip() in ("0", "1", "2"):
+        return {"retry_after_seconds": int(raw.strip())}
+    return {"read_retryable": False}
 
 
 def _sigv4_extract_error_code(body: bytes | str | None) -> str | None:
@@ -148274,16 +148304,18 @@ class _S3CompatibleTransport:
         response = self._dispatch(method="HEAD", key=key,
             payload_hash=SIGV4_UNSIGNED_PAYLOAD, extra_headers={"if-match": etag})
         if response.get("transport_error"):
-            return {"state": "unavailable", "reason": "conditional_head_transport_error"}
+            return {"state": "unavailable", "reason": "conditional_head_transport_error",
+                    **_object_storage_read_retry_hints(response)}
         status = response.get("status")
         if status in (404, 412):
-            return {"state": "changed"}
+            return {"state": "changed", "http_status": status}
         headers = response.get("headers") or {}
         returned = strong_etag(headers.get("etag")) if isinstance(headers, dict) else None
         size = _object_storage_parse_content_length(headers.get("content-length")) if isinstance(headers, dict) else None
         if status != 200 or returned != etag or size is None:
             if type(status) is int and 100 <= status <= 599 and status != 200:
-                return {"state": "unavailable", "reason": "conditional_head_http_error", "http_status": status}
+                return {"state": "unavailable", "reason": "conditional_head_http_error", "http_status": status,
+                        **_object_storage_read_retry_hints(response)}
             return {"state": "unavailable", "reason": "conditional_head_validator_unavailable"}
         return {"state": "unchanged", "etag": returned, "size": size}
 
@@ -148314,6 +148346,7 @@ class _S3CompatibleTransport:
                 "checksum_sha256": None,
                 "presence_state": "unavailable",
                 "reason": "head_transport_error", "whole_get_attempted": False,
+                **_object_storage_read_retry_hints(head),
             }
         if head_status == 404:
             return {
@@ -148321,6 +148354,7 @@ class _S3CompatibleTransport:
                 "size": None,
                 "checksum_sha256": None,
                 "presence_state": "absent",
+                "http_status": 404,
             }
         if head_status != 200:
             return {
@@ -148329,6 +148363,7 @@ class _S3CompatibleTransport:
                 "checksum_sha256": None,
                 "presence_state": "unavailable",
                 "reason": "head_http_error", "whole_get_attempted": False,
+                **_object_storage_read_retry_hints(head),
                 **({"http_status": head_status} if 100 <= head_status <= 599 else {}),
             }
         head_headers = head.get("headers") or {}
@@ -148387,6 +148422,8 @@ class _S3CompatibleTransport:
         headers = response.get("headers") or {}
         etag = strong_etag(headers.get("etag")) if isinstance(headers, dict) else None
         if observation is not None:
+            if response.get("transport_error") or status != 200:
+                observation.update(_object_storage_read_retry_hints(response))
             if response.get("transport_error"):
                 observation["reason"] = "get_transport_error"
             elif status != 200:

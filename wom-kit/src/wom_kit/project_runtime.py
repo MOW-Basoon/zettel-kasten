@@ -118,6 +118,12 @@ PROJECT_RUNTIME_TRANSIENT_UNLINK_BACKOFF_SECONDS = 0.025
 PROJECT_RUNTIME_TRANSIENT_TREE_SCAN_ATTEMPTS = 3
 PROJECT_RUNTIME_TRANSIENT_TREE_SCAN_BACKOFF_SECONDS = 0.025
 PROJECT_RUNTIME_TRANSIENT_WINDOWS_ERRORS = frozenset({5, 32, 33})
+REPOSITORY_RATE_LIMITED = "project_runtime_repository_identity_rate_limited"
+REPOSITORY_RATE_LIMIT_MESSAGE = "GitHub API 요청 한도에 도달해 공식 배포 저장소를 확인하지 못했습니다."
+REPOSITORY_RATE_LIMIT_ACTIONS = (
+    REPOSITORY_RATE_LIMIT_MESSAGE,
+    "한도가 복원되면 같은 대상 버전으로 project-version-update --dry-run을 다시 실행하고, 결과를 확인한 뒤 새로 승인하세요.",
+)
 
 
 class ProjectRuntimeError(RuntimeError):
@@ -170,6 +176,10 @@ class PreparedRuntimeCandidateIncompleteError(ProjectRuntimeError):
 
     def __init__(self) -> None:
         super().__init__("project_runtime_candidate_preparation_incomplete")
+
+    @property
+    def repository_rate_limited(self) -> bool:
+        return isinstance(self.__cause__, release_origin.RepositoryIdentityRateLimited)
 
 
 @dataclass(frozen=True)
@@ -886,8 +896,8 @@ def project_runtime_policy_document(raw: bytes | None) -> dict[str, Any] | None:
         "runtime_root": ".zettel-kasten/runtimes/vX.Y.Z",
         "active_version_pin": ".zettel-kasten/installed-version.txt",
         "launcher": ".zettel-kasten/bin/archive.cmd",
-        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.75.json",
-        "supply_lock_sha256": "sha256:9f485c0d4b383c44028e2a9ce97121d959726fff7968110f68be9b13d92c6109",
+        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.76.json",
+        "supply_lock_sha256": "sha256:c6f75f3d4eec04cba29fcc691462962881dae3853e0dd096660da7f08078007d",
         "global_path_mutation": False,
     }
     if value != expected:
@@ -1085,12 +1095,16 @@ def bootstrap_wheel_for_target(target: str) -> tuple[BootstrapWheel | None, dict
     if not isinstance(url, str) or not isinstance(archive_info, dict):
         return None, unavailable
     parsed = urllib.parse.urlparse(url)
-    path_match = release_origin.official_wheel_match(url)
+    try:
+        path_match = release_origin.resolve_official_wheel(url, expected_version=target_version)
+    except release_origin.RepositoryIdentityRateLimited:
+        unavailable["reason_code"] = REPOSITORY_RATE_LIMITED
+        unavailable["next_safe_actions"] = list(REPOSITORY_RATE_LIMIT_ACTIONS)
+        return None, unavailable
     if (
         parsed.scheme != "https"
         or (parsed.hostname or "").casefold() != "github.com"
         or path_match is None
-        or path_match.group("version") != target_version
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query
@@ -2898,7 +2912,10 @@ def plan_runtime(
     if required and installed["status"] == "unsafe":
         blockers.append("project_runtime_target_directory_invalid")
     if required and not installed.get("verified") and bootstrap is None:
-        blockers.append("project_runtime_exact_public_wheel_required")
+        if bootstrap_summary.get("reason_code") == REPOSITORY_RATE_LIMITED:
+            blockers.append(REPOSITORY_RATE_LIMITED)
+        else:
+            blockers.append("project_runtime_exact_public_wheel_required")
     if required and supply is None:
         blockers.append("project_runtime_exact_supply_lock_required")
     if required and supply is not None and supply.target_tag != f"v{_version(target)}":
@@ -2924,7 +2941,9 @@ def plan_runtime(
         blockers.append("project_runtime_launcher_path_unsafe")
     if required and inspection_truth["state"] == "unavailable":
         blockers.append(str(inspection_truth["reason_code"]))
-    if deferred and bootstrap is None:
+    if deferred and bootstrap_summary.get("reason_code") == REPOSITORY_RATE_LIMITED:
+        warnings.extend(REPOSITORY_RATE_LIMIT_ACTIONS)
+    elif deferred and bootstrap is None:
         warnings.append(
             "Project-runtime policy is deferred until the exact target tag is fetched; approval will fail closed if that tag requires a project runtime and this process is not the exact public release wheel."
         )
@@ -3182,7 +3201,7 @@ def _download_exact_artifact(
             and not initial_url.params
             and not initial_url.query
             and not initial_url.fragment
-            and release_origin.official_wheel_match(url) is not None
+            and release_origin.resolve_official_wheel(url) is not None
         )
     else:
         initial_valid = False

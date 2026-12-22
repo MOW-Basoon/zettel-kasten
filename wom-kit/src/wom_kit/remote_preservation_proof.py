@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
+import random
 import re
+import socket
+import time
+import urllib.error
 from pathlib import Path
 
 DOMAIN = b"wom-kit/remote-preservation-proof/v1\0"
@@ -21,7 +26,37 @@ ROOT = "profiles/local/remote-byte-proofs"
 
 _REMOTE_FAILURES = frozenset({"conditional_head_transport_error", "conditional_head_http_error",
     "conditional_head_validator_unavailable", "head_transport_error", "head_http_error",
-    "get_transport_error", "get_http_error"})
+    "get_transport_error", "get_http_error", "full_read_transport_error"})
+
+_TRANSIENT_HTTP = (408, 429, 500, 502, 503, 504)
+_MAX_READ_RETRIES = 2
+
+
+def transient_read_exception(error):
+    """Connection interruptions only. TLS, bad URLs and arbitrary I/O failures stay held."""
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+    return isinstance(error, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+
+
+def _retry_detail(result):
+    if not isinstance(result, dict) or result.get("read_retryable") is False:
+        return None
+    wait = result.get("retry_after_seconds", 0)
+    if type(wait) is not int or not 0 <= wait <= 2:
+        return None
+    reason = result.get("reason")
+    if not isinstance(reason, str) or reason not in _REMOTE_FAILURES:
+        return None
+    status = result.get("http_status")
+    if status is not None:
+        if type(status) is int and status in _TRANSIENT_HTTP and reason.endswith("_http_error"):
+            return {"provider_reason": reason, "http_status": status}
+    elif reason.endswith("_transport_error"):
+        return {"provider_reason": reason}
+    return None
 
 
 def _unavailable(result, reason):
@@ -134,13 +169,16 @@ class ExecutionTransport:
 
 class PreservationVerifier:
     """One execution's cache; lifetime must not cross an execution boundary."""
-    def __init__(self, transport, *, store_ref, execution_sha256, proof_store=None):
+    def __init__(self, transport, *, store_ref, execution_sha256, proof_store=None, retry_transient_reads=False):
         self.transport = transport
         self.store_ref = store_ref
         self.execution_sha256 = getattr(transport, "preservation_execution_token", execution_sha256)
         self.proof_store = proof_store
         shared = getattr(transport, "preservation_execution_proofs", None)
         self.proofs = shared if isinstance(shared, dict) else {}
+        self.retry_transient_reads = retry_transient_reads
+        self.read_retry_count = 0
+        self.presence_head_count = 0
         self.get_count = 0
         self.conditional_head_count = 0
         self.full_get_count = 0
@@ -159,6 +197,7 @@ class PreservationVerifier:
         advertised full size to observed traffic.
         """
         return {"full_get_count": self.full_get_count, "full_get_bytes": self.full_get_bytes,
+                "read_retry_count": self.read_retry_count,
                 "unmeasured_read_count": self.unmeasured_read_count,
                 "conditional_head_count": self.conditional_head_count, "proof_reuse_count": self.proof_reuse_count,
                 "proof_reuse_bytes": self.proof_reuse_bytes, "proof_write_count": self.proof_write_count,
@@ -191,9 +230,51 @@ class PreservationVerifier:
             return
         self.unmeasured_read_count += 1
 
-    def verify(self, *, key, object_id, size, heartbeat=lambda: None, require_current=False):
+    def _read(self, operation, call, heartbeat, history):
+        from .archive_services import _object_storage_backoff_ms
         from .operation_cancellation import OperationCancelled
         from .object_storage_preservation import _call_with_heartbeat
+
+        def attempt():
+            try:
+                return call()
+            except OperationCancelled:
+                raise
+            except Exception as error:
+                if transient_read_exception(error):
+                    return {"reason": operation + "_transport_error", "presence_state": "unavailable"}
+                return None
+
+        while True:
+            if operation == "conditional_head":
+                self.conditional_head_count += 1
+            elif operation == "head":
+                self.presence_head_count += 1
+            else:
+                self.get_count += 1
+            result = _call_with_heartbeat(attempt, heartbeat=heartbeat)
+            if not self.retry_transient_reads or len(history) >= _MAX_READ_RETRIES:
+                return result
+            detail = _retry_detail(result)
+            if detail is None:
+                return result
+            # The transport performs HEAD + streamed GET as one verification.
+            # Discard the interrupted digest and start a new observation.
+            if operation == "full_read":
+                self._measure_get(result)
+            delay = _object_storage_backoff_ms(len(history), random.random) / 1000
+            time.sleep(max(delay, result.get("retry_after_seconds", 0)))
+            heartbeat()
+            history.append(detail)
+            self.read_retry_count += 1
+
+    def read_presence(self, *, key, heartbeat):
+        history = []
+        result = self._read("head", lambda: self.transport.head_object(key=key, presence_only=True),
+                            heartbeat, history)
+        return result, history
+
+    def verify(self, *, key, object_id, size, heartbeat=lambda: None, require_current=False):
         if (not isinstance(object_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_id)
                 or type(size) is not int or size < 0):
             return {"state": "verification_unavailable"}
@@ -205,16 +286,14 @@ class PreservationVerifier:
         if cached is None and self.proof_store is not None and binding["remote"]:
             cached = self.proof_store.load(binding)
         conditional = getattr(self.transport, "head_object_if_match", None)
+        history = []
         if cached is not None and strong_etag(cached.get("etag")) and conditional:
-            self.conditional_head_count += 1
-            try:
-                check = _call_with_heartbeat(lambda: conditional(key=key, etag=cached["etag"]), heartbeat=heartbeat)
-            except OperationCancelled:
-                raise
-            except Exception:
-                return _unavailable({}, "conditional_head_unavailable")
+            check = self._read("conditional_head", lambda: conditional(key=key, etag=cached["etag"]),
+                               heartbeat, history)
             if not isinstance(check, dict):
-                return _unavailable({}, "conditional_head_unavailable")
+                check = {}
+            if self.retry_transient_reads and check.get("http_status") == 404:
+                return {"state": "absent", "http_status": 404, **({"retry_history": history} if history else {})}
             if (check.get("state") == "unchanged" and type(check.get("size")) is int
                     and check["size"] == size and check.get("etag") == cached["etag"]):
                 self.proofs[token] = cached
@@ -222,20 +301,20 @@ class PreservationVerifier:
                 self.proof_reuse_bytes += size
                 return {"state": "verified_match", "method": "conditional_head", "proof": cached}
             if check.get("state") != "changed":
-                return _unavailable(check, "conditional_head_unavailable")
+                failure = _unavailable(check, "conditional_head_unavailable")
+                if history:
+                    failure["retry_history"] = history
+                return failure
         elif not require_current and from_this_instance and cached.get("execution_sha256") == self.execution_sha256:
             # No validator available: reuse only in this explicit execution.
             self.same_execution_reuse_count += 1
             return {"state": "verified_match", "method": "same_execution", "proof": cached}
-        self.get_count += 1
-        try:
-            result = _call_with_heartbeat(lambda: self.transport.head_object(key=key, presence_only=False), heartbeat=heartbeat)
-        except OperationCancelled:
-            raise
-        except Exception:
-            self.unmeasured_read_count += 1
-            return _unavailable({}, "full_read_unavailable")
-        return self.accept(key=key, object_id=object_id, size=size, result=result)
+        result = self._read("full_read", lambda: self.transport.head_object(key=key, presence_only=False),
+                            heartbeat, history)
+        outcome = self.accept(key=key, object_id=object_id, size=size, result=result)
+        if history and outcome["state"] != "verified_match":
+            outcome["retry_history"] = history
+        return outcome
 
     def accept(self, *, key, object_id, size, result):
         """Record a just-completed whole GET from an existing upload writer."""
@@ -246,6 +325,8 @@ class PreservationVerifier:
             return _unavailable({}, "full_read_unavailable")
         self._measure_get(result)
         if result.get("presence_state") == "absent" and result.get("present") is False:
+            if self.retry_transient_reads and result.get("http_status") == 404:
+                return {"state": "absent", "http_status": 404}
             return {"state": "absent"}
         if result.get("presence_state") != "present" or result.get("present") is not True:
             return _unavailable(result, "head_unavailable")

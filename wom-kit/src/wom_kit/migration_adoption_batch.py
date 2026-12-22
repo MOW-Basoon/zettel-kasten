@@ -10,7 +10,6 @@ from . import archive_services as services
 from . import migration_review_control as control
 from . import object_storage_adoption as adoption
 from . import object_storage_cleanup as cleanup
-from . import object_storage_preservation as preservation
 from .exact_human_approval_windows import ExactHumanApprovalOperation
 from .exact_human_approval_workflow import _execute_exact_human_approved_write
 from .migration_remote_proof import MigrationProofStore
@@ -80,21 +79,21 @@ def load_for_publication(plan, transport, attempt):
     return observed
 
 
-def _probe(root, scope, verifier, head_query, oid, remote_key, size):
+def _probe(root, scope, verifier, oid, remote_key, size):
     try:
         cleanup.assert_remote_available(root, store_ref=scope["store"], remote_key=remote_key, object_id=oid)
     except cleanup.ObjectStorageCleanupError as error:
         return {"stage": "remote_availability", "reason_code": error.code}
-    head = preservation._call_with_heartbeat(
-        lambda: head_query.query(remote_key=remote_key, expected_size=size, heartbeat=lambda: None),
-        heartbeat=checkpoint,
-    )
+    response, history = verifier.read_presence(key=remote_key, heartbeat=checkpoint)
+    head = adoption.ObjectStorageHeadQueryAdapter.classify(response, expected_size=size)
     if head.state != "verified_match":
         detail = {"stage": "location_registration_head", "reason_code": "object_storage_adoption_remote_" + head.state}
         if head.reason:
             detail["provider_reason"] = head.reason
         if head.http_status is not None:
             detail["http_status"] = head.http_status
+        if history:
+            detail["retry_history"] = history
         return detail
     # Independent of the first presence/size check, authenticate the current
     # remote contents via full GET or a matching validator of a full GET.
@@ -105,6 +104,8 @@ def _probe(root, scope, verifier, head_query, oid, remote_key, size):
             detail["provider_reason"] = result["reason"]
         if type(result.get("http_status")) is int:
             detail["http_status"] = result["http_status"]
+        if result.get("retry_history"):
+            detail["retry_history"] = result["retry_history"]
         return detail
     return None
 
@@ -137,22 +138,19 @@ def _collect(root, selection, scope, inventory, pending, already_registered, fac
     transport = factory()
     _check_binding(root, scope["provider"], scope["store"], scope["remote"], transport)
     proofs = MigrationProofStore(root, project=project, provider=scope["provider"])
-    verifier = PreservationVerifier(transport, store_ref=scope["store"], execution_sha256=selection, proof_store=proofs)
-    head_query = adoption.ObjectStorageHeadQueryAdapter(transport)
+    verifier = PreservationVerifier(transport, store_ref=scope["store"], execution_sha256=selection,
+                                    proof_store=proofs, retry_transient_reads=True)
     nonce = adoption._sha_bytes(attempt)
     started = time.monotonic()
     last = started
     total = len(selected)
     ready, held, failures, pages = set(), {}, [], []
     verified_existing = set()
-    presence_heads = 0
     matched_page, existing_page, held_page = [], [], []
     if progress:
         progress("migration_location_registration", "Checking selected remote locations", 0, total)
     for index, (oid, (key, size)) in enumerate(sorted(selected.items()), 1):
-        problem = _probe(root, scope, verifier, head_query, oid, key, size)
-        if not problem or problem["stage"] != "remote_availability":
-            presence_heads += 1
+        problem = _probe(root, scope, verifier, oid, key, size)
         if problem:
             detail = {"item_ref": item_reference(selection, oid), **problem}
             held[oid] = problem["reason_code"]
@@ -172,7 +170,8 @@ def _collect(root, selection, scope, inventory, pending, already_registered, fac
         if boundary:
             page = {"schema": _PAGE, "selection_sha256": selection, "attempt_sha256": nonce,
                     "ordinal": len(pages), "matched": matched_page, "verified_existing": existing_page, "held": held_page,
-                    "checked": index, "total": total, "metrics": {**verifier.metrics(), "presence_head_count": presence_heads}}
+                    "checked": index, "total": total,
+                    "metrics": {**verifier.metrics(), "presence_head_count": verifier.presence_head_count}}
             pages.append(_store(root, project, page))
             matched_page, existing_page, held_page = [], [], []
         if progress and (boundary or time.monotonic() - last >= 2):
@@ -189,7 +188,7 @@ def _collect(root, selection, scope, inventory, pending, already_registered, fac
     summary = {"schema": _REVIEW, "archive_id": scope["archive_id"], "provider": scope["provider"],
                "store": scope["store"], "remote": scope["remote"], "key_map_sha256": scope["batch_key_map_sha256"],
                "selection_sha256": selection, "attempt_sha256": nonce, "pages": pages}
-    metrics = {**verifier.metrics(), "presence_head_count": presence_heads,
+    metrics = {**verifier.metrics(), "presence_head_count": verifier.presence_head_count,
                "registration_objects_checked": total, "registration_objects_held": len(held),
                "registration_seconds": round(time.monotonic() - started, 3)}
     return {"registered_ids": frozenset(), "verified_existing_ids": frozenset(verified_existing),

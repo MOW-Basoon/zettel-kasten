@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.76 이관 사본 일부를 정리한 뒤 남은 사본 확인하기
+
+원래 선택값으로 --prepare-migration-locations --dry-run을 실행하세요. 이전에 준비한 목록과 비교하려면 미리보기에서 --previous-ready-selection-sha256을 추가하세요. 위치 확인 후 새로 준비된 사본만 별도로 미리 보고 승인하세요. [재개 절차](wom-kit/docs/migration-offload.ko.md)를 참고하세요.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0476-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.76/wom_kit-0.4.76-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.75 이관 선택의 원격 위치 등록 이어가기
 
 v0.4.74에서 받은 선택값을 유지하세요. 원격 위치 등록을 진행한 뒤 준비된 사본 수와 바이트를 확인하고 그 묶음만 별도로 정리 승인할 수 있습니다. 확인할 수 없는 항목은 다음 실행에서 다시 확인합니다. 현재 원격 버전과 대조할 보호 증빙이 없는 오브제는 전체 바이트를 새로 읽어야 합니다.

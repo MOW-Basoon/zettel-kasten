@@ -67,10 +67,12 @@ class MigrationAdoptionBatchTests(unittest.TestCase):
         self.assertEqual(result["held"], {last.object_id: "object_storage_adoption_remote_unavailable"})
         self.assertEqual(result["item_refs"], [{"item_ref": batch.item_reference(selection, last.object_id),
             "stage": "location_registration_head", "reason_code": "object_storage_adoption_remote_unavailable",
-            "provider_reason": "head_http_error", "http_status": 503}])
+            "provider_reason": "head_http_error", "http_status": 503,
+            "retry_history": [{"provider_reason": "head_http_error", "http_status": 503}] * 2}])
         self.assertTrue(any(event[0] == "migration_location_publication" for event in events), events)
         self.assertEqual(result["metrics"]["full_get_count"], 1)
-        self.assertEqual(result["metrics"]["presence_head_count"], 2)
+        self.assertEqual(result["metrics"]["presence_head_count"], 4)
+        self.assertEqual(result["metrics"]["read_retry_count"], 2)
         self.assertNotIn(last.remote_key, json.dumps(result["item_refs"]))
         self.assertEqual((f.root / first.receipt_relative).read_bytes(), old_receipt)
         self.assertTrue(all(Path(item["path"]).is_file() for item in inventory["matches"]))

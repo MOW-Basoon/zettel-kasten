@@ -1,7 +1,7 @@
 # Agent Operator Capabilities Manifest
 
-Current v0.4.75 candidate: resume remote location registration for a verified migration selection (letter 194): protected remote byte proofs, item-level registration outcomes and separate approval of eligible physical copies. [Release scope](releases/v0.4.75.md). Other ongoing requests are not included in this claim.
-Current release candidate: v0.4.75 resume remote location registration for a verified migration selection (letter 194); [release scope](releases/v0.4.75.md).
+Current v0.4.76 candidate: resume remaining migration copies after a partial cleanup (letter 195): remaining-copy counts, bounded read retries and private reports for the final remote check. [Release scope](releases/v0.4.76.md). Other ongoing requests are not included in this claim.
+Current release candidate: v0.4.76 resume remaining migration copies after a partial cleanup (letter 195); [release scope](releases/v0.4.76.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and writer-session coverage gate
 
@@ -222,7 +222,7 @@ field remain `history_not_audited`. Inventory, shared capability availability,
 and command help consume the same content-free history. Current availability
 continues to be parser-derived; history does not grant execution authority.
 
-For the current v0.4.75 candidate parser, the inventory snapshot is:
+For the current v0.4.76 candidate parser, the inventory snapshot is:
 
 ```text
 canonical executable command paths: 312
