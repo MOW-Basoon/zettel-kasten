@@ -16,6 +16,7 @@ from .operation_cancellation import checkpoint
 
 
 SCHEMA = "wom-kit/migration-location-preparation/v1"
+CLEANUP_SCHEMA = "wom-kit/migration-offload-cleanup/v1"
 
 
 def _ref(parent, value):
@@ -24,10 +25,14 @@ def _ref(parent, value):
 
 def read_report(root, parent, digest, targets, item_ref=None):
     report = control.read(root, digest, "location-report")
-    if (report.get("schema") != SCHEMA or report.get("parent_selection_sha256") != parent
+    if (report.get("schema") not in (SCHEMA, CLEANUP_SCHEMA) or report.get("parent_selection_sha256") != parent
             or activity.digest(report) != digest):
         raise migration.MigrationOffloadError("migration_location_report_invalid")
-    result = {**report, "preparation_ok": report["ok"], "ok": True, "location_report_sha256": digest}
+    outcome = "preparation_ok" if report["schema"] == SCHEMA else "cleanup_ok"
+    result = {"report_only": True, **report, outcome: report["ok"], "ok": True, "location_report_sha256": digest}
+    if report["schema"] == CLEANUP_SCHEMA:
+        result.update(recorded_deleted_count=report["deleted_count"], recorded_local_bytes_freed=report["local_bytes_freed"],
+                      deleted_count=0, local_bytes_freed=0, deletion_performed=False)
     if item_ref is None:
         return result
     from .migration_adoption_batch import item_reference
@@ -39,6 +44,111 @@ def read_report(root, parent, digest, targets, item_ref=None):
     if not copies:
         raise migration.MigrationOffloadError("migration_location_report_invalid")
     return {**result, "failed_items": [failure], "selected_item_copies": copies}
+
+
+def _ready_paths(parent, record, child):
+    """Match physical copies, including duplicates of the same remote object."""
+    if (child.get("parent_selection_sha256") != parent or child.get("scope") != record["scope"]
+            or child.get("schema") != record["schema"] or child.get("adoption_required") != {}):
+        raise migration.MigrationOffloadError("migration_ready_selection_invalid")
+    original = {item["path"]: item for item in record["inventory"]["matches"]}
+    ready = child["inventory"]["matches"]
+    paths = {item["path"] for item in ready}
+    if not paths or len(paths) != len(ready) or any(original.get(item["path"]) != item for item in ready):
+        raise migration.MigrationOffloadError("migration_ready_selection_invalid")
+    return paths
+
+
+def _resume_preview(root, parent, record, previous_ready, remaining, held, previous, item_ref):
+    completed = previous.get("absent_after_recorded_cleanup", 0)
+    summary = {"original_copy_count": len(record["inventory"]["matches"]),
+               "completed_copy_count": completed,
+               "completed_bytes": previous.get("absent_after_recorded_cleanup_bytes", 0),
+               "recheck_copy_count": len(remaining), "locally_held_copy_count": len(held),
+               "recheck_object_count": len({item["object_id"] for item in remaining}),
+               "full_read_object_count": None if remaining else 0}
+    if not previous_ready:
+        return {"resume_summary": summary}
+    child = control.read(root, previous_ready, "batch-selection")
+    if activity.digest(child) != previous_ready:
+        raise migration.MigrationOffloadError("migration_ready_selection_invalid")
+    paths = _ready_paths(parent, record, child)
+    # A signed ready selection identifies membership, not the result of a
+    # previous HTTP request. In particular v0.4.75 stored no such result.
+    unresolved = [*remaining, *held]
+    outstanding = [item for item in unresolved if item["path"] in paths]
+    summary.update(previous_ready_remaining_count=len(outstanding),
+                   outside_previous_ready_count=len(unresolved) - len(outstanding),
+                   previous_ready_remaining_refs=[_ref(parent, item["path"]) for item in outstanding],
+                   previous_failure_detail="원인 확인 불가" if outstanding else None)
+    result = {"resume_summary": summary}
+    if item_ref:
+        item = next((item for item in outstanding if _ref(parent, item["path"]) == item_ref), None)
+        if item is None:
+            raise migration.MigrationOffloadError("migration_location_item_ref_unknown")
+        result["selected_item_copies"] = [{key: item[key] for key in ("path", "object_id", "size")}]
+        result["failed_items"] = [{"item_ref": item_ref, "stage": "previous_ready_selection",
+                                   "reason_code": "previous_outcome_unknown", "cause_detail": "원인 확인 불가",
+                                   "next_safe_action": "PC 사본을 보존하고 원래 선택에서 현재 상태를 다시 확인하세요."}]
+    return result
+
+
+def outside_ready(root, parent, child, progress):
+    """Count only signed parent copies outside this approval, before writing."""
+    if not parent:
+        return 0, 0
+    record = control.read(root, parent, "batch-selection")
+    if activity.digest(record) != parent or record.get("parent_selection_sha256"):
+        raise migration.MigrationOffloadError("migration_ready_selection_invalid")
+    paths = _ready_paths(parent, record, child)
+    outside = [item for item in record["inventory"]["matches"] if item["path"] not in paths]
+    remaining, held, previous = _previous_cleanup(root, parent, outside, progress)
+    return previous.get("absent_after_recorded_cleanup", 0), len(remaining) + len(held)
+
+
+def cleanup_failure(parent, item, reason, stage, remote=None):
+    row = {"item_ref": _ref(parent, item["path"]), "stage": stage, "reason_code": reason}
+    if remote:
+        if remote.get("reason"):
+            row["provider_reason"] = remote["reason"]
+        if type(remote.get("http_status")) is int:
+            row["http_status"] = remote["http_status"]
+        if remote.get("retry_history"):
+            row["retry_history"] = remote["retry_history"]
+    if reason == "remote_verification_unavailable":
+        if not row.get("http_status") and row.get("provider_reason") in (
+                None, "conditional_head_unavailable", "head_unavailable", "full_read_unavailable"):
+            row["cause_detail"] = "원인 확인 불가"
+        action = "PC 사본을 보존하고 연결과 읽기 권한을 확인한 뒤 원래 선택으로 다시 미리 보세요."
+    elif reason.startswith("remote_"):
+        action = "PC 사본을 보존하고 원격 원본의 위치와 내용을 확인하세요."
+    else:
+        action = "PC 경로와 보호 사유를 확인한 뒤 원래 선택으로 다시 미리 보세요."
+    return {**row, "next_safe_action": action}
+
+
+def cleanup_report(root, parent, digest, project, result, outside, failures):
+    previous, preparation_held = outside
+    completed = previous + result["already_absent_after_intent"] + result["deleted_count"]
+    remaining = preparation_held + len(failures)
+    summary = {"original_copy_count": completed + remaining, "completed_copy_count": completed,
+               "remaining_copy_count": remaining, "preparation_held_count": preparation_held,
+               "cleanup_held_count": len(failures)}
+    report = {"cleanup_summary": summary, **result, "parent_selection_sha256": parent,
+              "selection_sha256": digest, "failed_items": failures,
+              "next_safe_actions": (["원래 선택값(parent_selection_sha256)으로 --apply-migration 과 "
+                                     "--prepare-migration-locations --dry-run 을 실행하세요."] if remaining else [])}
+    if failures:
+        ref = activity.digest(report)
+        try:
+            control.save(root, ref, "location-report", report, outside=Path(project))
+        except (OSError, ValueError, RuntimeError, migration.services.ArchiveServiceError):
+            # The deletions and their individual receipts already happened.
+            # Preserve the exact return value even if this extra copy fails.
+            report["report_save_error"] = "migration_cleanup_report_unavailable"
+        else:
+            report["location_report_sha256"] = ref
+    return report
 
 
 def _current_scope(root, scope, original):
@@ -65,25 +175,14 @@ def _previous_cleanup(root, parent, candidates, progress):
         checkpoint()
         if progress and index % 100 == 0:
             progress("migration-cleanup-reconciliation", "inspecting signed paths and local receipts", index, len(candidates))
-        path = Path(item["path"])
-        receipt = migration._existing_deletion_receipt(root, "", parent, path, external=True, batch_item=item)
-        if receipt is not None and receipt != {"selection": parent, "item": activity.digest(item)}:
-            raise migration.MigrationOffloadError("migration_receipt_invalid")
-        try:
-            info = activity._safe_path(path).lstat()
-        except FileNotFoundError:
-            if receipt is not None:
-                counts["absent_after_recorded_cleanup"] += 1
-                counts["absent_after_recorded_cleanup_bytes"] += item["size"]
-                continue
-            reason = "migration_absent_without_cleanup_receipt"
-        except (OSError, ValueError):
-            reason = "migration_local_copy_unreadable"
-        else:
+        reason, info = migration._batch_copy_state(root, parent, item)
+        if reason == "absent_after_recorded_cleanup":
+            counts[reason] += 1
+            counts["absent_after_recorded_cleanup_bytes"] += item["size"]
+            continue
+        if not reason:
             identity = item["state"]["identity"]
-            if receipt is not None:
-                reason = "replacement_after_completion"
-            elif (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                   and (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
                   == (identity["device"], identity["inode"], item["size"], item["state"]["mtime_ns"])):
                 remaining.append(item)
@@ -156,16 +255,23 @@ def prepare(root, args, factory, record, parent, pending, *, progress=None, expl
     if not explicit and evidence != inventory["batch_git_evidence"]:
         raise migration.MigrationOffloadError("migration_preparation_required")
     remaining, previous_held, previous = _previous_cleanup(root, parent, inventory["matches"], progress)
+    remaining_keys = {item["object_id"] for item in remaining}
+    pending = {oid: key for oid, key in pending.items() if oid in remaining_keys}
     plan = {"schema": SCHEMA, "parent": parent, "current_git": evidence, "pending_sha256": activity.digest(pending),
-            "previous_cleanup": previous}
+            "previous_cleanup": previous, "remaining_sha256": activity.digest(remaining)}
     plan_sha = activity.digest(plan)
     result = {"schema": SCHEMA, "parent_selection_sha256": parent, "plan_sha256": plan_sha,
               "pending_location_count": len(pending), "deleted_count": 0, "local_bytes_freed": 0,
               "deletion_performed": False, "local_effects_state": "none", "previous_cleanup": previous}
     if args.dry_run:
-        return {**result, "dry_run": True, "ok": True, "state": "location_preparation_preview",
-                "next_safe_actions": ["Repeat --prepare-migration-locations with --approve and this plan SHA-256. "
-                                      "This step keeps all PC copies."]}
+        preview = _resume_preview(root, parent, record, getattr(args, "previous_ready_selection_sha256", None),
+                                  remaining, previous_held, previous, getattr(args, "migration_item_ref", None))
+        actions = ["Repeat --prepare-migration-locations with --approve and this plan SHA-256. "
+                   "This step keeps all PC copies."] if remaining else []
+        if previous_held:
+            actions.append("Check the local holds in previous_cleanup. Keep replacements and unexplained gaps protected.")
+        return {**preview, **result, "dry_run": True, "ok": True,
+                "state": "location_preparation_preview", "next_safe_actions": actions}
     reviewer = migration.services.safe_project_intake_actor_id(args.reviewed_by)
     if reviewer is None or args.expected_manifest_sha256 != (plan_sha if explicit else parent):
         raise migration.MigrationOffloadError("migration_selection_approval_required")
@@ -213,12 +319,14 @@ def prepare(root, args, factory, record, parent, pending, *, progress=None, expl
         return {**result, "ok": True, "state": "all_locations_registered",
                 "remote_io": outcome["metrics"], "ready_selection_sha256": parent}
     child = _child(root, parent, record, evidence, ready, held)
-    failures = list(outcome["item_refs"])
-    remote_failed = set(outcome["held"])
+    failed_checks = {row["item_ref"]: row for row in outcome["item_refs"]}
+    failures = []
     for item in held:
-        if item["object_id"] not in remote_failed:
-            failures.append({"item_ref": _ref(parent, item["path"]), "stage": "local_copy_review",
-                             "reason_code": item["reason"]})
+        oid, reason = item["object_id"], item["reason"]
+        detail = {"stage": "local_copy_review", "reason_code": reason}
+        if reason == outcome["held"].get(oid):
+            detail = failed_checks[adoption.item_reference(parent, oid)]
+        failures.append({**detail, "item_ref": _ref(parent, item["path"])})
     report = {**result, "ok": bool(ready), "dry_run": False,
               "state": "migration_locations_partially_ready" if held else "migration_locations_ready",
               "ready_selection_sha256": child, "ready_copy_count": len(ready),

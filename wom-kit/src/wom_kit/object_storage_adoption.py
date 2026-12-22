@@ -832,6 +832,10 @@ class ObjectStorageHeadQueryAdapter:
         except Exception:
             return ObjectStorageHeadQueryResult("unavailable", False, False, None, "head_transport_error")
         heartbeat()
+        return self.classify(result, expected_size=expected_size)
+
+    @staticmethod
+    def classify(result: Any, *, expected_size: int) -> ObjectStorageHeadQueryResult:
         if not isinstance(result, dict):
             return ObjectStorageHeadQueryResult("unavailable", False, False, None)
         if (
@@ -849,7 +853,9 @@ class ObjectStorageHeadQueryAdapter:
         observed = result.get("size") if type(result.get("size")) is int else None
         if not present:
             absent = result.get("present") is False and result.get("presence_state") == "absent"
-            return ObjectStorageHeadQueryResult("absent" if absent else "unavailable", False, False, observed)
+            status = result.get("http_status")
+            return ObjectStorageHeadQueryResult("absent" if absent else "unavailable", False, False, observed,
+                                                http_status=404 if absent and type(status) is int and status == 404 else None)
         if result.get("presence_state") not in (None, "present") or result.get("verification_state") not in (None, "complete"):
             return ObjectStorageHeadQueryResult("unavailable", False, False, observed)
         if observed != expected_size:

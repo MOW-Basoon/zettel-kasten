@@ -525,7 +525,8 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
     if batch:
         from .migration_remote_proof import MigrationProofStore
         proofs = MigrationProofStore(root, project=Path(batch["project"]), provider=provider, key_provider=key_provider)
-    verifier = PreservationVerifier(transport, store_ref=store_ref, execution_sha256=execution_sha256, proof_store=proofs)
+    verifier = PreservationVerifier(transport, store_ref=store_ref, execution_sha256=execution_sha256,
+                                    proof_store=proofs, retry_transient_reads=True)
     verified = []
     held = [item for item in inventory["held"] if not item.get("remote_check_only")]
     candidates = [*inventory["matches"], *(item for item in inventory["held"] if item.get("remote_check_only"))]
@@ -851,8 +852,12 @@ def cleanup_selection(root, args, factory, *, progress=None):
         cleanup._authorize(root, operation=operation.value, reviewed_by=reviewer, exact_human_approval_claim=claim,
                            expected_plan_sha256=digest, expected_exact_approval_plan_sha256=binding.plan_sha256,
                            expected_exact_approval_target_binding_sha256=binding.target_binding_sha256)
+        outside = (0, 0)
+        if batch:
+            from .migration_location_preparation import outside_ready
+            outside = outside_ready(root, record.get("parent_selection_sha256"), record, progress)
         result = _remove_verified_copies(root, scope, inventory, directory, digest, factory, progress=progress,
-                                         parent_selection=record.get("parent_selection_sha256"))
+                                         parent_selection=record.get("parent_selection_sha256"), outside=outside)
         if registration_metrics is not None:
             result["registration_remote_io"] = registration_metrics
         return result
@@ -888,7 +893,8 @@ def _revalidate_git_for_deletion(source, path, *, root=None, evidence=None, batc
         raise LegacyCleanupBoundDeleteError("protected_project_directory")
 
 
-def _remove_verified_copies(root, scope, inventory, directory, digest, factory, *, progress=None, parent_selection=None):
+def _remove_verified_copies(root, scope, inventory, directory, digest, factory, *, progress=None, parent_selection=None,
+                            outside=(0, 0)):
     from .operation_target_leases import TargetLeases
     from .exact_operation_manifest import exact_operation_writer_lock
     from .legacy_cleanup_bound_delete import LegacyCleanupBoundDeleteError, _delete_exact_approved_file
@@ -902,8 +908,17 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
     proofs = None if independent or batch else ProofStore(root)
     if batch:
         from .migration_remote_proof import MigrationProofStore
+        from .migration_location_preparation import cleanup_failure, cleanup_report
         proofs = MigrationProofStore(root, project=Path(batch["project"]), provider=scope["provider"])
-    verifier = PreservationVerifier(transport, store_ref=scope["store"], execution_sha256=digest, proof_store=proofs)
+    verifier = PreservationVerifier(transport, store_ref=scope["store"], execution_sha256=digest,
+                                    proof_store=proofs, retry_transient_reads=True)
+    failures = []
+
+    def hold(item, reason, stage="cleanup_local_review", remote=None):
+        retained[reason] += 1
+        if batch:
+            failures.append(cleanup_failure(receipt_selection, item, reason, stage, remote))
+
     deleted = freed = already = 0
     for start in range(0, len(targets), 128):
         checkpoint()
@@ -921,13 +936,21 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                 if not path.is_relative_to(source) or path == source:
                     raise MigrationOffloadError("migration_selection_invalid")
                 prefix = directory + "/" + activity.digest(item)[7:]
-                receipt = _existing_deletion_receipt(root, prefix, receipt_selection, path, external=bool(independent or batch),
-                                                     batch_item=item if batch else None)
+                if batch:
+                    status, _ = _batch_copy_state(root, receipt_selection, item)
+                    if status == "absent_after_recorded_cleanup":
+                        already += 1
+                    elif status:
+                        hold(item, status)
+                    else:
+                        remaining.append(item)
+                    continue
+                receipt = _existing_deletion_receipt(root, prefix, receipt_selection, path, external=bool(independent))
                 if receipt is not None:
                     if receipt != {"selection": receipt_selection, "item": activity.digest(item)}:
                         raise MigrationOffloadError("migration_receipt_invalid")
                     if os.path.lexists(path):
-                        retained["replacement_after_completion"] += 1
+                        hold(item, "replacement_after_completion")
                     else:
                         already += 1
                     continue
@@ -945,7 +968,8 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                     group = batch_git.checked_group(root.resolve(), source, batch)
                     guard.seal(group)
                 except (OSError, ValueError, RuntimeError):
-                    retained["migration_git_review_evidence_changed"] += len(remaining)
+                    for item in remaining:
+                        hold(item, "migration_git_review_evidence_changed")
                     continue
             _, groups = preservation._read_manifest_groups(root, progress=None)
             draft = offload._draft_retention_evidence(root)
@@ -955,14 +979,14 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
             for item in remaining:
                 oid, path = item["object_id"], Path(item["path"])
                 if not os.path.lexists(path) or oid in draft.referenced or oid in draft.fidelity_sources:
-                    retained["missing_or_protected"] += 1
+                    hold(item, "missing_or_protected")
                     continue
                 rows = groups.get(oid, [])
                 remote = (restore._remote_location(rows[0], provider_kind=scope["provider"],
                           store_ref=scope["store"], archive_root=root) if len(rows) == 1 else None)
                 if (not remote or remote["remote_key"] != item["remote_key"] or
                         _record_status(rows, item["size"], scope["old_store"], scope["provider"], item["remote_key"], scope["store"])):
-                    retained["manifest_changed"] += 1
+                    hold(item, "manifest_changed")
                     continue
                 pending.append(item)
             checked = protect_local_references(root, {"matches": pending, "held": [], "folder": str(source)})
@@ -978,25 +1002,25 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                                            for item in checked["matches"])
                     checked["matches"] = []
             for item in checked["held"]:
-                retained[item["reason"]] += 1
+                hold(item, item["reason"])
             _check_binding(root, scope["provider"], scope["store"], scope["remote"], transport)
             for item in checked["matches"]:
                 checkpoint()
                 path = Path(item["path"])
                 if guard and guard.changed:
-                    retained["migration_git_review_evidence_changed"] += 1
+                    hold(item, "migration_git_review_evidence_changed")
                     continue
                 try:
                     cleanup.assert_remote_available(root, store_ref=scope["store"], remote_key=item["remote_key"],
                                                     object_id=item["object_id"])
                 except cleanup.ObjectStorageCleanupError as error:
-                    retained[error.code] += 1
+                    hold(item, error.code, "cleanup_remote_availability")
                     continue
                 # Each removal checks its own validator or obtains a fresh whole GET.
                 fresh = verifier.verify(key=item["remote_key"], object_id=item["object_id"],
                                         size=item["size"], heartbeat=checkpoint, require_current=True)
                 if fresh["state"] != "verified_match":
-                    retained["remote_" + fresh["state"]] += 1
+                    hold(item, "remote_" + fresh["state"], "cleanup_remote_verification", fresh)
                     continue
                 prefix = directory + "/" + activity.digest(item)[7:]
                 receipt = {"selection": receipt_selection, "item": activity.digest(item)}
@@ -1016,9 +1040,9 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                     if isinstance(error, LegacyCleanupBoundDeleteError) and (error.code in {
                         "migration_git_inventory_unavailable", "protected_project_directory"
                     } or error.code.startswith("migration_git_review_")):
-                        retained[error.code] += 1
+                        hold(item, error.code, "cleanup_deletion")
                     else:
-                        retained["local_copy_changed_or_in_use"] += 1
+                        hold(item, "local_copy_changed_or_in_use", "cleanup_deletion")
                     continue
                 if independent:
                     single_control.save(root, digest, "done", receipt)
@@ -1031,10 +1055,13 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                 freed += item["size"]
     if progress:
         progress("migration-local-cleanup", f"done removing {deleted} copies, {freed} bytes", len(targets), len(targets))
-    return {"schema": "wom-kit/migration-offload-cleanup/v1", "ok": not retained, "remote_io": verifier.metrics(),
+    result = {"schema": "wom-kit/migration-offload-cleanup/v1", "ok": not retained, "remote_io": verifier.metrics(),
             "state": "review_required" if retained else "complete", "deleted_count": deleted,
             "local_bytes_freed": freed, "already_absent_after_intent": already,
             "held_reasons": dict(retained), "managed_folder_selected_bytes": 0}
+    if batch:
+        return cleanup_report(root, receipt_selection, digest, batch["project"], result, outside, failures)
+    return result
 
 
 def _batch_receipt(root, digest, item, kind, document=None):
@@ -1046,12 +1073,30 @@ def _batch_receipt(root, digest, item, kind, document=None):
     single_control.save(root, binding, name, document)
 
 
-def _existing_deletion_receipt(root, prefix, digest, path, *, external, batch_item=None):
-    if batch_item is not None:
-        done = _batch_receipt(root, digest, batch_item, "done")
-        if done is not None or os.path.lexists(path):
-            return done
-        return _batch_receipt(root, digest, batch_item, "intent")
+def _batch_copy_state(root, parent, item):
+    receipt = _batch_receipt(root, parent, item, "done")
+    expected = {"selection": parent, "item": activity.digest(item)}
+    if receipt is not None and receipt != expected:
+        raise MigrationOffloadError("migration_receipt_invalid")
+    try:
+        info = activity._safe_path(item["path"]).lstat()
+    except FileNotFoundError:
+        if receipt is not None:
+            return "absent_after_recorded_cleanup", None
+        # An intent can precede a failed unlink. A missing path alone does
+        # not identify who removed it or how much space WOM reclaimed.
+        intent = _batch_receipt(root, parent, item, "intent")
+        if intent is None:
+            return "migration_absent_without_cleanup_receipt", None
+        if intent != expected:
+            raise MigrationOffloadError("migration_receipt_invalid")
+        return "migration_absent_after_unconfirmed_intent", None
+    except (OSError, ValueError):
+        return "migration_local_copy_unreadable", None
+    return ("replacement_after_completion" if receipt is not None else None), info
+
+
+def _existing_deletion_receipt(root, prefix, digest, path, *, external):
     if external:
         done = single_control.read(root, digest, "done", optional=True)
         if done is not None or os.path.lexists(path):

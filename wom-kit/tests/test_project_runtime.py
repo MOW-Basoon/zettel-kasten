@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -295,7 +296,7 @@ class ProjectRuntimeTests(unittest.TestCase):
             "wom-kit/project-runtime-supply-lock-v*.json text eol=lf",
             attributes.splitlines(),
         )
-        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.75.json").read_bytes()
+        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.76.json").read_bytes()
         policy = project_runtime.project_runtime_policy_document(
             (KIT_ROOT / "project-runtime-policy.json").read_bytes()
         )
@@ -303,21 +304,21 @@ class ProjectRuntimeTests(unittest.TestCase):
         assert policy is not None
         self.assertEqual(
             policy["supply_lock"],
-            "wom-kit/project-runtime-supply-lock-v0.4.75.json",
+            "wom-kit/project-runtime-supply-lock-v0.4.76.json",
         )
         self.assertEqual(
             policy["supply_lock_sha256"],
-            "sha256:9f485c0d4b383c44028e2a9ce97121d959726fff7968110f68be9b13d92c6109",
+            "sha256:c6f75f3d4eec04cba29fcc691462962881dae3853e0dd096660da7f08078007d",
         )
         supply = project_runtime.project_runtime_supply_lock(
             raw,
-            expected_target="v0.4.75",
+            expected_target="v0.4.76",
         )
         self.assertIsNotNone(supply)
         assert supply is not None
         self.assertEqual(
             supply.sha256,
-            "9f485c0d4b383c44028e2a9ce97121d959726fff7968110f68be9b13d92c6109",
+            "c6f75f3d4eec04cba29fcc691462962881dae3853e0dd096660da7f08078007d",
         )
         self.assertEqual(
             [(item.distribution, item.version, item.size_bytes, item.sha256) for item in supply.artifacts],
@@ -554,6 +555,51 @@ class ProjectRuntimeTests(unittest.TestCase):
         with patch.object(origin.urllib.request, "urlopen", side_effect=OSError):
             self.assertIsNone(origin.official_wheel_match(url))
             self.assertIsNotNone(origin.official_wheel_match(url.replace("example-owner", "mow-coding")))
+
+    def test_repository_throttling_is_specific_private_and_recoverable(self) -> None:
+        origin = project_runtime.release_origin
+        origin._current_repository.cache_clear()
+        self.addCleanup(origin._current_repository.cache_clear)
+        url = ("https://github.com/example-owner/zettel-kasten/releases/download/"
+               "v0.4.3/wom_kit-0.4.3-py3-none-any.whl")
+        direct = {"url": url, "archive_info": {"hashes": {"sha256": "a" * 64}}}
+        with (
+            patch.object(project_runtime.importlib.metadata, "distribution") as distribution,
+            patch.object(origin.urllib.request, "urlopen") as lookup,
+        ):
+            distribution.return_value.version = "0.4.3"
+            distribution.return_value.read_text.return_value = json.dumps(direct)
+            for endpoint, status, headers, message, limited in (
+                (origin.REPOSITORY_URL, 403, {"X-RateLimit-Remaining": "0"}, "", True),
+                (origin.REPOSITORY_URL, 403, {}, "API rate limit exceeded for PRIVATE", True),
+                (origin.REPOSITORY_URL, 403, {}, "You have exceeded a secondary rate limit.", True),
+                (origin.REPOSITORY_URL, 429, {}, "", True),
+                (origin.REPOSITORY_URL, 403, {}, "Forbidden", False),
+                (origin.REPOSITORY_URL, 404, {"X-RateLimit-Remaining": "0"}, "", False),
+                ("https://example.invalid/metadata", 429, {}, "", False),
+            ):
+                with self.subTest(status=status, message=message):
+                    body = io.BytesIO(json.dumps({"message": message}).encode())
+                    lookup.side_effect = urllib.error.HTTPError(endpoint, status, "PRIVATE", headers, body)
+                    wheel, result = project_runtime.bootstrap_wheel_for_target("0.4.3")
+                    self.assertIsNone(wheel)
+                    self.assertFalse(result["available"])
+                    self.assertNotIn("PRIVATE", json.dumps(result))
+                    self.assertTrue(body.closed)
+                    if limited:
+                        self.assertEqual(result["reason_code"], project_runtime.REPOSITORY_RATE_LIMITED)
+                        self.assertIn("--dry-run", " ".join(result["next_safe_actions"]))
+                    else:
+                        self.assertEqual(result["reason_code"], "running_distribution_not_from_exact_public_release_wheel")
+            lookup.side_effect = None
+            response = lookup.return_value.__enter__.return_value
+            response.geturl.return_value = origin.REPOSITORY_URL
+            response.read.return_value = json.dumps(
+                {"id": origin.REPOSITORY_ID, "full_name": "example-owner/zettel-kasten"}
+            ).encode()
+            wheel, result = project_runtime.bootstrap_wheel_for_target("0.4.3")
+            self.assertTrue(result["available"])
+            self.assertEqual(wheel.sha256, "a" * 64)
 
     def test_runtime_mutation_snapshot_detects_and_then_confirms_orphan_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

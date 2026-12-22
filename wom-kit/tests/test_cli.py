@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 import unicodedata
+import urllib.error
 import uuid
 from contextlib import (
     ExitStack,
@@ -9589,6 +9590,100 @@ class ArchiveCliTests(unittest.TestCase):
                     ensure_ascii=False,
                 )
                 self.assertNotIn(sentinel, combined)
+
+    def test_project_version_update_reports_rate_limit_instead_of_reinstall(self) -> None:
+        origin = project_runtime.release_origin
+        origin._current_repository.cache_clear()
+        self.addCleanup(origin._current_repository.cache_clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = self.create_project_version_update_fixture(root, project_runtime_policy=True)
+            artifacts = self.project_runtime_candidate_artifact_fixture(root, fixture)
+            wheel = artifacts["bootstrap"]
+            url = f"https://github.com/example-owner/zettel-kasten/releases/download/{wheel.tag}/{wheel.file_name}"
+            direct = {"url": url, "archive_info": {"hashes": {"sha256": wheel.sha256}}}
+            def exhausted(*args: Any, **kwargs: Any) -> None:
+                raise urllib.error.HTTPError(
+                    origin.REPOSITORY_URL, 403, "PRIVATE", {"X-RateLimit-Remaining": "0"}, io.BytesIO()
+                )
+
+            preview = [
+                "project-version-update", str(fixture["project_root"]), "--target", wheel.tag,
+                "--dry-run", "--format", "json",
+            ]
+            with (
+                patch.object(project_runtime.importlib.metadata, "distribution") as distribution,
+                patch.object(origin.urllib.request, "urlopen", side_effect=exhausted),
+            ):
+                distribution.return_value.version = wheel.version
+                distribution.return_value.read_text.return_value = json.dumps(direct)
+                if archive_services.WOM_KIT_PROJECT_UPDATE_APPROVAL_PLATFORM_SUPPORTED:
+                    code, stdout, _ = self.run_cli_split(preview)
+                    deferred = json.loads(stdout)
+                    self.assertEqual(code, 0, deferred)
+                    self.assertEqual(deferred["status"], "ready_to_fetch_on_approve")
+                    self.assertIn("GitHub API 요청 한도", deferred["next_safe_actions"][0])
+                    self.assertFalse(deferred["fetch"]["attempted"])
+                with (
+                    patch.object(archive_services, "wom_kit_project_update_runtime_policy", return_value=artifacts["policy"]),
+                    patch.object(archive_services, "wom_kit_project_update_runtime_supply", return_value=artifacts["supply"]),
+                ):
+                    code, stdout, _ = self.run_cli_split(preview)
+            result = json.loads(stdout)
+            self.assertEqual(code, 1, result)
+            self.assertEqual(result["status"], "blocked")
+            self.assertIn(project_runtime.REPOSITORY_RATE_LIMITED, result["blockers"])
+            self.assertIn(project_runtime.REPOSITORY_RATE_LIMITED, result["blocker_codes"])
+            self.assertNotIn("project_runtime_exact_public_wheel_required", result["blockers"])
+            self.assertIn("GitHub API 요청 한도", result["next_safe_actions"][0])
+            self.assertIn("--dry-run", result["next_safe_actions"][1])
+            self.assertNotIn("Reinstall", stdout)
+            self.assertNotIn("PRIVATE", stdout)
+            self.assertFalse(result["pins"]["written_paths"])
+            self.assertFalse((fixture["metadata_root"] / "version-update.lock").exists())
+
+    @unittest.skipUnless(WINDOWS_PROJECT_RUNTIME, "the production runtime supply is Windows CPython 3.12")
+    def test_project_update_redirect_rate_limit_keeps_recovery_lock(self) -> None:
+        origin = project_runtime.release_origin
+        origin._current_repository.cache_clear()
+        self.addCleanup(origin._current_repository.cache_clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = self.create_project_version_update_fixture(root, project_runtime_policy=True)
+            artifacts = self.project_runtime_candidate_artifact_fixture(root, fixture)
+            wheel = artifacts["bootstrap"]
+            url = f"https://github.com/mow-coding/zettel-kasten/releases/download/{wheel.tag}/{wheel.file_name}"
+            direct = {"url": url, "archive_info": {"hashes": {"sha256": wheel.sha256}}}
+
+            def redirect(request: Any, **kwargs: Any) -> None:
+                handler = project_runtime._RuntimeArtifactRedirectHandler(**kwargs)
+                handler.redirect_request(request, None, 301, "Moved", {}, url.replace("mow-coding", "example-owner"))
+                self.fail("A redirected source must be verified before connecting")
+
+            error = urllib.error.HTTPError(origin.REPOSITORY_URL, 429, "PRIVATE", {}, io.BytesIO())
+            with (
+                patch.object(archive_services, "wom_kit_project_update_runtime_policy", return_value=artifacts["policy"]),
+                patch.object(archive_services, "wom_kit_project_update_runtime_supply", return_value=artifacts["supply"]),
+                patch.object(project_runtime.importlib.metadata, "distribution") as distribution,
+                patch.object(origin.urllib.request, "urlopen", side_effect=error),
+                patch.object(project_runtime, "_open_runtime_artifact", side_effect=redirect),
+            ):
+                distribution.return_value.version = wheel.version
+                distribution.return_value.read_text.return_value = json.dumps(direct)
+                code, stdout, _ = self.run_cli_split([
+                    "project-version-update", str(fixture["project_root"]), "--target", wheel.tag,
+                    "--approve", "--affirm-external-writers-quiescent", "--reviewed-by", "person:fixture",
+                    "--format", "json",
+                ])
+            result = json.loads(stdout)
+            self.assertEqual(code, 1, result)
+            self.assertEqual(result["status"], "failed_rollback_incomplete")
+            self.assertIn(project_runtime.REPOSITORY_RATE_LIMITED, result["blocker_codes"])
+            self.assertIn("project_runtime_candidate_preparation_incomplete", result["blockers"])
+            self.assertIn("잠금", result["next_safe_actions"][1])
+            self.assertNotIn("PRIVATE", stdout)
+            self.assertFalse(result["pins"]["written_paths"])
+            self.assertTrue((fixture["metadata_root"] / "version-update.lock").exists())
 
     def test_project_version_update_dry_run_defers_unfetched_tag_without_writes(self) -> None:
         if shutil.which("git") is None:

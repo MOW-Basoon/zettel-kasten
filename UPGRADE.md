@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.76 Resume a partial migration cleanup
+
+Use the original signed selection with --prepare-migration-locations --dry-run. To compare the remaining copies with the last ready subset, add --previous-ready-selection-sha256 during preview. Review and approve preparation, then separately preview and approve the new ready subset. See the [walkthrough](wom-kit/docs/migration-offload.ko.md).
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0476-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.76/wom_kit-0.4.76-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.75 Resume registration for a signed migration selection
 
 Keep the selection from v0.4.74. Prepare current remote locations, review the ready copies and their bytes, and approve cleanup for that subset. Unresolved items can be checked again. A fresh whole-object read is required when no protected proof carries a current remote validator.

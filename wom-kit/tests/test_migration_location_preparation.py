@@ -7,7 +7,21 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import test_migration_current_git_scope as fixtures
-from wom_kit import archive_cli, archive_services
+from wom_kit import archive_cli, archive_services, activity_cleanup, migration_offload
+
+
+class ReconciliationTests(unittest.TestCase):
+    def test_an_intent_or_access_denial_is_not_a_completed_cleanup(self):
+        item = {"path": "synthetic-copy"}
+        receipt = {"selection": "parent", "item": activity_cleanup.digest(item)}
+        for receipts, error, expected in (
+                ([receipt], PermissionError(), "migration_local_copy_unreadable"),
+                ([None, receipt], FileNotFoundError(), "migration_absent_after_unconfirmed_intent"),
+                ([None, None], FileNotFoundError(), "migration_absent_without_cleanup_receipt"),
+                ([receipt], FileNotFoundError(), "absent_after_recorded_cleanup")):
+            with self.subTest(expected=expected), patch.object(migration_offload, "_batch_receipt", side_effect=receipts), \
+                    patch.object(activity_cleanup, "_safe_path", side_effect=error):
+                self.assertEqual(migration_offload._batch_copy_state(None, "parent", item), (expected, None))
 
 
 @unittest.skipUnless(os.name == "nt", "requires authenticated Windows selection records and native deletion")
@@ -107,6 +121,96 @@ class MigrationLocationPreparationTests(fixtures.CurrentGitProjectFixture):
         self.assertEqual((result["ready_copy_count"], result["held_copy_count"], result["deleted_count"]), (1, 1, 0))
         self.assertTrue(self.copy.exists() and (f.source/"owned.txt").exists())
         self.assertNotEqual(result["ready_selection_sha256"], parent)
+
+    def test_resume_distinguishes_preparation_and_last_remote_check_per_physical_copy(self):
+        f = self.fixture
+        duplicate = f.source / "second-declared-copy"
+        duplicate.write_bytes(self.copy.read_bytes())
+        parent, connection, store = self.sign_parent()
+        original = store.head_object
+
+        def prepare_failure(*, key, presence_only):
+            if key == "originals/owned":
+                return {"presence_state": "unavailable", "present": None, "reason": "head_http_error",
+                        "http_status": 403}
+            return original(key=key, presence_only=presence_only)
+
+        with patch.object(store, "head_object", prepare_failure):
+            code, prepared = self.prepare(parent, connection)
+        self.assertEqual(code, 0, prepared)
+        child = prepared["ready_selection_sha256"]
+        calls = []
+
+        def cleanup_failure(*, key, presence_only):
+            calls.append(key)
+            if len(calls) == 1:
+                return original(key=key, presence_only=presence_only)
+            return {"presence_state": "unavailable", "present": None, "reason": "get_http_error",
+                    "http_status": 503, "private": "hidden-provider-details"}
+
+        with patch.object(store, "head_object", cleanup_failure):
+            code, result = self.call(child, connection, "--approve", "--reviewed-by", "person:test",
+                                     "--expected-manifest-sha256", child)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["cleanup_summary"], {"original_copy_count": 3, "completed_copy_count": 1,
+                         "remaining_copy_count": 2, "preparation_held_count": 1, "cleanup_held_count": 1})
+        self.assertEqual(result["remote_io"]["read_retry_count"], 2)
+        self.assertEqual(len(calls), 4)
+        failure, = result["failed_items"]
+        self.assertEqual((failure["stage"], failure["provider_reason"], failure["http_status"]),
+                         ("cleanup_remote_verification", "get_http_error", 503))
+        self.assertEqual(len(failure["retry_history"]), 2)
+        self.assertTrue(failure["next_safe_action"])
+        for private in ("hidden-provider-details", "originals/declared", str(f.source)):
+            self.assertNotIn(private, json.dumps(result, ensure_ascii=False))
+        text = io.StringIO()
+        with redirect_stdout(text):
+            archive_cli.print_object_storage_offload_result(result, "text")
+        self.assertIn("준비 중 1개 + 삭제 직전 1개", text.getvalue().splitlines()[0])
+        self.assertIn("get_http_error HTTP 503", text.getvalue())
+        code, detail = self.call(parent, connection, "--dry-run", "--migration-location-report",
+                                 result["location_report_sha256"], "--migration-item-ref", failure["item_ref"])
+        self.assertEqual(code, 0, detail)
+        self.assertFalse(detail["cleanup_ok"])
+        self.assertEqual((detail["report_only"], detail["deleted_count"], detail["local_bytes_freed"],
+                          detail["recorded_deleted_count"]), (True, 0, 0, 1))
+        survivor, = [path for path in (self.copy, duplicate) if path.is_file()]
+        self.assertEqual([row["path"] for row in detail["selected_item_copies"]], [str(survivor.resolve())])
+        self.assertEqual(survivor.read_bytes(), b"declared original")
+        self.assertEqual((f.source / "owned.txt").read_bytes(), b"owned original")
+        store.reads.clear()
+        previous = ["--previous-ready-selection-sha256", child]
+        code, plan = self.call(parent, connection, "--prepare-migration-locations", "--dry-run", *previous)
+        self.assertEqual(code, 0, plan)
+        summary = plan["resume_summary"]
+        self.assertEqual((summary["completed_copy_count"], summary["recheck_copy_count"],
+                          summary["previous_ready_remaining_count"], summary["outside_previous_ready_count"]),
+                         (1, 2, 1, 1))
+        self.assertEqual(summary["previous_ready_remaining_refs"], [failure["item_ref"]])
+        self.assertIsNone(summary["full_read_object_count"])
+        self.assertEqual(summary["previous_failure_detail"], "원인 확인 불가")
+        code, prior = self.call(parent, connection, "--prepare-migration-locations", "--dry-run", *previous,
+                                "--migration-item-ref", failure["item_ref"])
+        self.assertEqual((code, prior["selected_item_copies"]), (0, detail["selected_item_copies"]))
+        self.assertEqual(prior["failed_items"][0]["cause_detail"], "원인 확인 불가")
+        for flags in (["--dry-run", *previous], ["--prepare-migration-locations", "--dry-run",
+                                                "--previous-ready-selection-sha256", parent],
+                      ["--prepare-migration-locations", *previous, "--approve", "--reviewed-by", "person:test",
+                       "--expected-manifest-sha256", plan["plan_sha256"]]):
+            self.assertNotEqual(self.call(parent, connection, *flags)[0], 0)
+        self.assertEqual(store.reads, [])
+        code, resumed = self.call(parent, connection, "--prepare-migration-locations", "--approve",
+                                  "--reviewed-by", "person:test", "--expected-manifest-sha256", plan["plan_sha256"])
+        self.assertEqual((code, resumed.get("ready_copy_count")), (0, 2), resumed)
+        ready = resumed["ready_selection_sha256"]
+        code, done = self.call(ready, connection, "--approve", "--reviewed-by", "person:test",
+                               "--expected-manifest-sha256", ready)
+        self.assertEqual((code, done["deleted_count"], done["cleanup_summary"]["completed_copy_count"]), (0, 2, 3))
+        self.assertEqual(done["cleanup_summary"]["remaining_copy_count"], 0)
+        self.assertEqual(done["next_safe_actions"], [])
+        store.reads.clear()
+        code, plan = self.call(parent, connection, "--prepare-migration-locations", "--dry-run")
+        self.assertEqual((code, plan["resume_summary"]["full_read_object_count"], store.reads), (0, 0, []))
 
     def test_previously_registered_location_is_held_if_no_longer_available(self):
         f = self.fixture

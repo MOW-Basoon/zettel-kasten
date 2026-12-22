@@ -112,6 +112,50 @@ if ($verified.migration_folder.verified_count -ne 1 -or -not $verified.selection
 
 ### 3. 검증된 사본만 정리한다
 
+#### v0.4.75에서 일부를 정리한 뒤 남은 사본만 확인하기
+
+이전 실행이 끝났는지 먼저 확인한다. 실행 중 끊겼다면 아래의 `operation-control` 두 명령으로 상태와 복구 계획을 확인한다. 같은 Windows 사용자로 프로젝트를 v0.4.76으로 업데이트하고 새 프로젝트 실행기를 연다. 업데이트 도중 `project_runtime_repository_identity_rate_limited`가 나오면 GitHub의 공개 저장소 확인 요청 한도가 풀릴 때까지 기다린다. 실행 중인 갱신이나 잠금이 있다면 해당 작업의 복구 안내를 먼저 따른다. 이후 같은 버전으로 갱신을 다시 미리 보고 새로 승인한다.
+
+1~2단계에서 사용한 `$wom`, `$archive`, `$current`, `$connection`을 그대로 사용한다. 예전 전체 원격 검증의 `selection_sha256`과 직전 위치 등록의 `ready_selection_sha256`을 구분한다. 두 번째 값은 이전 준비 목록과의 비교용이다. 이 값이 없으면 `$compare = @()`로 두고 원래 선택으로 진행할 수 있다.
+
+```powershell
+& $wom --version
+$parent = Read-Host '전체 원격 검증 결과의 selection_sha256'
+$previous = Read-Host '직전 위치 등록 결과의 ready_selection_sha256 (없으면 Enter)'
+$resume = @('--store-ref', $current, '--apply-migration', $parent)
+$compare = @()
+if ($previous) { $compare = @('--previous-ready-selection-sha256', $previous) }
+$view = & $wom object-storage-offload $archive @resume @connection --prepare-migration-locations --dry-run @compare --format json | ConvertFrom-Json
+if (-not $view.ok -or -not $view.plan_sha256) { throw '미리보기의 오류와 다음 조치를 확인하세요.' }
+$view.resume_summary
+$view.previous_cleanup
+```
+
+`completed_copy_count`는 정리 기록이 있고 현재 경로가 비어 있는 사본 수다. `recheck_copy_count`는 다시 확인할 사본 수, `locally_held_copy_count`는 교체됐거나 상태가 불분명해 다시 확인할 대상에서 제외한 수다. 파일 경로가 여러 개여도 같은 원격 원본은 `recheck_object_count`에서 한 번 센다. 미리보기는 R2를 읽지 않는다. `full_read_object_count`가 비어 있으면 아직 전체 읽기 필요 여부를 모른다. 실제 전체 읽기 횟수와 바이트는 실행 결과의 `remote_io`에서 확인한다.
+
+이전 준비 목록도 지정했다면 `outside_previous_ready_count`와 `previous_ready_remaining_count`를 합쳐 아직 정리되지 않은 수와 대조한다. v0.4.75의 선택 기록만으로는 마지막 개별 실패 원인을 알아낼 수 없다. 이전 준비 목록에 있었다는 사실만으로 해당 사본의 삭제가 시도됐다고 단정할 수도 없다.
+
+이전 준비 목록에서 남은 경로 한 곳을 찾으려면 `$view.resume_summary.previous_ready_remaining_refs`에서 참조 하나를 고른다. 다음 명령의 결과에는 그 사본의 로컬 경로가 표시된다. 완료 기록이 없고 삭제를 시작한 기록만 있는 빈 경로는 `migration_absent_after_unconfirmed_intent`로 보류된다. 이 경우 이전 작업의 복구 계획과 실제 경로를 먼저 확인한다.
+
+```powershell
+& $wom object-storage-offload $archive @resume @connection --prepare-migration-locations --dry-run @compare --migration-item-ref (Read-Host '이전 준비 목록의 남은 사본 참조') --format text
+```
+
+다시 확인할 수와 보류 사유를 검토한다. 다시 확인할 사본이 있으면 아래의 **첫 승인**부터 진행한다. 이때 비교용 옵션은 뺀다. 전체 장부의 `--verify-migration`은 반복하지 않는다. 위치 확인 결과에서 새로 받은 준비 목록만 별도 미리 보기와 정리 승인에 사용한다. 일시적인 읽기 실패는 최대 두 번 더 시도한다. 긴 대기 안내나 원격 원본 변경 등으로 확인을 끝내지 못한 사본은 보존한다.
+
+아래 정리 승인까지 마친 뒤 `$done`에서 결과를 확인한다. `cleanup_summary`는 원래 선택 안에서 누적 완료와 남은 사본을 센다. `deleted_count`와 `local_bytes_freed`는 이번 실행분이다. 삭제 직전 실패는 `failed_items`에서 단계, 사유, 제공된 HTTP 상태, 다음 조치를 확인한다. 과거 정리 보고서를 조회하면 이번 실행분은 0이고 당시 수치는 `recorded_deleted_count`와 `recorded_local_bytes_freed`에 나온다.
+
+```powershell
+$done.cleanup_summary
+$done.failed_items | Select-Object -First 10
+if ($done.location_report_sha256) {
+  $report = @('--migration-location-report', $done.location_report_sha256)
+  & $wom object-storage-offload $archive @resume @connection @report --dry-run --format text
+  # 특정 사본의 경로는 아래 명령으로만 확인한다.
+  # & $wom object-storage-offload $archive @resume @connection @report --migration-item-ref (Read-Host 'item_ref') --dry-run --format text
+}
+```
+
 #### v0.4.74에서 R2 위치 등록 도중 멈춘 선택 이어가기
 
 v0.4.74에서 이미 받은 전체 장부의 `selection_sha256`을 보관한다. `exact_human_approval_state_unknown`과 `cause_stage=domain_writer`가 함께 나오면 결과 파일에서 `cause_code`도 확인한다. `object_storage_adoption_remote_unavailable`은 위치 등록에 필요한 원격 확인을 마치지 못했다는 뜻이다. 어느 파일이 없어졌는지, PC에서 몇 바이트를 비웠는지는 그 코드만으로 알 수 없다. 실행 중 출력된 `op:sha256:…` 참조로 작업이 종료됐는지 확인한다.
@@ -122,7 +166,7 @@ $op = Read-Host '멈춘 작업의 operation_ref'
 & $wom operation-control $archive --operation-ref $op --action recovery-plan --dry-run --format json
 ```
 
-기존 작업이 종료됐으면 같은 프로젝트를 공식 업데이트로 v0.4.75로 올리고 같은 Windows 사용자로 프로젝트 실행기를 새로 연다. v0.4.74에는 실패한 위치를 제외한 새 선택을 발행하는 기능이 없다. v0.4.75는 **기존 선택값**으로 시작한다. 이때 원래 전체 장부의 `--verify-migration`을 다시 실행할 필요가 없다.
+기존 작업이 종료됐으면 같은 프로젝트를 공식 업데이트로 v0.4.76으로 올리고 같은 Windows 사용자로 프로젝트 실행기를 새로 연다. v0.4.75부터 **기존 선택값**으로 시작할 수 있다. 이때 원래 전체 장부의 `--verify-migration`을 다시 실행할 필요가 없다.
 
 ```powershell
 # 1~2단계와 같은 $wom, $archive, $current, $connection을 사용한다.
@@ -132,9 +176,14 @@ $parent = (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).selection_sh
 if (-not $parent) { throw '이전 검증 결과의 selection_sha256을 확인하세요.' }
 $resume = @('--store-ref', $current, '--apply-migration', $parent)
 $view = & $wom object-storage-offload $archive @resume @connection --prepare-migration-locations --dry-run --format json | ConvertFrom-Json
-$view | Select-Object state, pending_location_count, previous_cleanup
+$view | Select-Object state, pending_location_count, previous_cleanup, resume_summary
 if (-not $view.ok -or -not $view.plan_sha256) { throw '기존 선택의 위치 등록 미리보기를 확인하세요.' }
+```
 
+**첫 승인** 전에는 다시 확인할 사본 수와 로컬 보류를 검토한다.
+
+```powershell
+if ($view.resume_summary.recheck_copy_count -eq 0) { throw '다시 확인할 사본이 없습니다. 로컬 보류 내역을 확인하세요.' }
 # 첫 승인은 현재 R2 위치를 확인하고 WOM에 등록한다. PC 삭제는 0건이다.
 $prepared = & $wom object-storage-offload $archive @resume @connection --prepare-migration-locations --approve --reviewed-by person:operator --expected-manifest-sha256 $view.plan_sha256 --progress --format json | ConvertFrom-Json
 $prepared | Select-Object state, ready_copy_count, ready_bytes, held_copy_count, local_bytes_freed, location_report_sha256
@@ -165,7 +214,7 @@ if ($prepared.ready_selection_sha256) {
   $preview | Select-Object planned_object_count, planned_local_bytes_freed, held_count
   if ($preview.ok -and $preview.planned_object_count -gt 0) {
     $done = & $wom object-storage-offload $archive @ready @connection --approve --reviewed-by person:operator --expected-manifest-sha256 $prepared.ready_selection_sha256 --progress --format json | ConvertFrom-Json
-    $done | Select-Object state, deleted_count, local_bytes_freed, held_reasons, remote_io
+    $done | Select-Object state, cleanup_summary, deleted_count, local_bytes_freed, held_reasons, remote_io, location_report_sha256
   }
 }
 ```
