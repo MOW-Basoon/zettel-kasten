@@ -21,7 +21,8 @@ Two paths share one planner:
 
 Never deleted: the pinned and previous runtime, the running interpreter,
 anything while a project update holds its lock or an update transaction is
-open, an update result or capsule whose delivery is pending, receipts,
+open, an update result or capsule whose delivery is pending, migration
+selections and results or journals still needed for recovery, receipts,
 approval claims, credential records, manifests, ledgers and locks. Only
 WOM-named regular files or validated WOM trees are touched; a file another
 program holds open is skipped and retried next time. Paths are never echoed.
@@ -39,7 +40,8 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Collection, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -57,6 +59,19 @@ PARTIAL_MIN_AGE_SECONDS = 86400
 KEEP_NEWEST_RECORDS = 5
 KEEP_NEWEST_JOURNALS = 20
 MAX_ITEMS_PER_CATEGORY = 10000
+MAX_REVIEW_BYTES = 4 * 1024 * 1024
+
+
+def _coverage(protected: int, *, project_only: bool = False) -> dict[str, Any]:
+    outside = [
+        "프로젝트와 아카이브의 AI 작업물",
+        "반입 대기본·이관 사본·WOM 관리본의 보존 상태",
+        "R2 등 원격 저장소의 내용",
+        "다른 프로젝트와 PC의 나머지 영역",
+    ]
+    if project_only:
+        outside.append("아카이브 진단 결과·작업 일지·복원 중간 파일과 사용자 설치 환경·임시 파일")
+    return {"protected_record_count": protected, "not_inspected": outside}
 
 PROJECT_CATEGORIES = ("old_runtimes", "update_results", "update_handoff_capsules", "operation_journals")
 APPROVAL_ONLY_CATEGORIES = ("bootstrap_environments", "temporary_files", "restore_partials", "archive_results")
@@ -212,7 +227,8 @@ def _item(category: str, path: Path, *, size: int, mtime: float, scope: str, kin
 
 
 def _old_files(folder: Path, pattern: re.Pattern[str], *, category: str, scope: str, min_age: float,
-               keep_newest: int, now: float, eligible=None) -> list[dict[str, Any]]:
+               keep_newest: int, now: float, protected: Counter[str],
+               finished_results: Collection[str] = ()) -> list[dict[str, Any]]:
     if not _plain_dir(folder):
         return []
     entries = []
@@ -232,36 +248,95 @@ def _old_files(folder: Path, pattern: re.Pattern[str], *, category: str, scope: 
     for index, (mtime, path, info) in enumerate(entries):
         if index < keep_newest or now - mtime <= min_age:
             continue
-        if eligible is not None and not eligible(path):
+        digest = _finished_digest(path, category, finished_results)
+        if digest is None:
+            protected[category] += 1
             continue
-        items.append(_item(category, path, size=info.st_size, mtime=mtime, scope=scope, kind="file"))
+        items.append({**_item(category, path, size=info.st_size, mtime=mtime, scope=scope, kind="file"),
+                      "_record_sha256": digest})
         if len(items) >= MAX_ITEMS_PER_CATEGORY:
             break
     return items
 
 
-def _journal_finished(path: Path) -> bool:
-    """A journal whose last record is a completed, delivered operation; an unreadable one is junk."""
+def _needs_recovery(value: Any) -> bool:
+    """A successful command can still be a selection for a later approval."""
+    if isinstance(value, list):
+        return any(_needs_recovery(row) for row in value)
+    if not isinstance(value, dict):
+        return False
+    if str(value.get("schema", "")).startswith("wom-kit/migration-"):
+        return True
+    if any(value.get(key) for key in (
+            "selection_sha256", "parent_selection_sha256", "ready_selection_sha256", "staged_selection_sha256",
+            "location_report_sha256", "progress_checkpoint_sha256", "remaining_copy_count",
+            "held_count", "failed_items", "recovery_required", "resume_required", "resume_supported",
+            "outcome_requires_reconciliation")):
+        return True
+    if value.get("effects_state") == "unknown" or value.get("state") in (
+            "recovery_required", "review_required", "interrupted", "in_progress", "incomplete"):
+        return True
+    return any(_needs_recovery(child) for child in value.values() if isinstance(child, (dict, list)))
 
+
+def _journal_finished(raw: bytes, finished_results: Collection[str]) -> bool:
+    rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    if not rows or not all(isinstance(row, dict) for row in rows):
+        return False
+    kind = rows[0].get("operation_kind")
+    if not kind or any(row.get("operation_kind") != kind for row in rows):
+        return False
+    last = rows[-1]
+    # A successful offload or activity operation can have issued a selection
+    # or held copies. Its journal carries only the digest of the actual result.
+    if kind in ("object_storage_offload", "migration_local_offload", "activity_cleanup"):
+        digest = last.get("result_sha256")
+        if not isinstance(digest, str) or digest not in finished_results:
+            return False
+    return (last.get("event") == "completed" and last.get("terminal") is True
+            and last.get("result_available") is True and last.get("result_ok", True) is True
+            and last.get("exit_code", 0) == 0 and not _needs_recovery(rows)
+            and (kind != "project_version_update" or last.get("terminal_delivery_acknowledged") is True))
+
+
+def _result_finished(document: Any, category: str) -> bool:
+    if not isinstance(document, dict) or _needs_recovery(document):
+        return False
+    if category == "update_handoff_capsules":
+        return (document.get("schema"), document.get("state")) in (
+            ("wom-kit/project-version-update-terminal-handoff/v0.4.16", "terminal_ready"),
+            ("wom-kit/project-version-update-cancellation-terminal-handoff/v0.4.19", "terminal_ready_unapproved"))
+    if document.get("ok") is not True:
+        return False
+    execution = document.get("cli_execution")
+    return "cli_execution" not in document or (
+        isinstance(execution, dict) and execution.get("status") == "completed"
+        and execution.get("exit_code") == 0 and execution.get("result_available") is True)
+
+
+def _finished_digest(path: Path, category: str, finished_results: Collection[str]) -> str | None:
+    """Keep unreadable, changing or ambiguous records. Never publish their contents."""
     try:
         info = os.lstat(path)
-        if info.st_size > 2 * 1024 * 1024:
-            return False
-        lines = [line for line in path.read_bytes().splitlines() if line.strip()]
-        first = json.loads(lines[0])
-        last = json.loads(lines[-1])
-    except (OSError, ValueError, IndexError):
-        return True
-    if not isinstance(first, dict) or not isinstance(last, dict):
-        return True
-    if last.get("event") != "completed" or last.get("terminal") is not True:
-        return False
-    if first.get("operation_kind") == "project_version_update":
-        return last.get("terminal_delivery_acknowledged") is True or last.get("result_available") is False
-    return True
+        limit = 2 * 1024 * 1024 if category == "operation_journals" else MAX_REVIEW_BYTES
+        if not _plain_file(info) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
+            return None
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return None
+            raw = stream.read(info.st_size + 1)
+        current = os.lstat(path)
+        if (not os.path.samestat(info, current) or len(raw) != info.st_size
+                or info.st_mtime_ns != current.st_mtime_ns):
+            return None
+        finished = (_journal_finished(raw, finished_results) if category == "operation_journals"
+                    else _result_finished(json.loads(raw), category))
+        return _sha256(raw) if finished else None
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
-def _project_items(project_root: Path, now: float) -> tuple[list[dict[str, Any]], list[str]]:
+def _project_items(project_root: Path, now: float, protected: Counter[str]) -> tuple[list[dict[str, Any]], list[str]]:
     notes: list[str] = []
     items: list[dict[str, Any]] = []
     base = project_root / ".zettel-kasten"
@@ -307,24 +382,27 @@ def _project_items(project_root: Path, now: float) -> tuple[list[dict[str, Any]]
         notes.append("update_result_delivery_pending_results_kept")
     else:
         items += _old_files(base / "diagnostics", _UPDATE_RESULT_RE, category="update_results", scope="project",
-                            min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_RECORDS, now=now)
+                            min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_RECORDS, now=now,
+                            protected=protected)
         items += _old_files(base / "private" / "version-update-terminal", _CAPSULE_RE,
                             category="update_handoff_capsules", scope="project",
-                            min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_RECORDS, now=now)
+                            min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_RECORDS, now=now,
+                            protected=protected)
     items += _old_files(base / "operations", _JOURNAL_RE, category="operation_journals", scope="project",
                         min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_JOURNALS, now=now,
-                        eligible=_journal_finished)
+                        protected=protected)
     return items, notes
 
 
-def _archive_items(archive_root: Path, now: float) -> list[dict[str, Any]]:
+def _archive_items(archive_root: Path, now: float, protected: Counter[str]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     diagnostics = archive_root / ".wom-scratch" / "diagnostics"
     items += _old_files(diagnostics, _ARCHIVE_RESULT_RE, category="archive_results", scope="archive",
-                        min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_RECORDS, now=now)
+                        min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_RECORDS, now=now,
+                        protected=protected)
     items += _old_files(diagnostics / ".operations", _JOURNAL_RE, category="operation_journals", scope="archive",
                         min_age=FINISHED_RECORD_MIN_AGE_SECONDS, keep_newest=KEEP_NEWEST_JOURNALS, now=now,
-                        eligible=_journal_finished)
+                        protected=protected, finished_results={"sha256:" + item["_record_sha256"] for item in items})
     sinks = archive_root / "profiles" / "local" / "exact-operations" / "restore-sinks"
     if _plain_dir(sinks):
         for current, dirs, files in os.walk(sinks, followlinks=False):
@@ -392,22 +470,28 @@ def _project_root(archive_root: Path) -> Path:
     return archive_services._project_update_resume_project_root_read_only(archive_root)
 
 
-def _collect(archive_root: Path, *, now: float, project_only: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
+def _collect(archive_root: Path, *, now: float, project_only: bool = False
+             ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     project_root = _project_root(archive_root) if not project_only else archive_root
-    items, notes = _project_items(project_root, now)
+    protected: Counter[str] = Counter()
+    items, notes = _project_items(project_root, now, protected)
     if not project_only:
-        items += _archive_items(archive_root, now)
+        items += _archive_items(archive_root, now, protected)
         user_items, user_notes = _user_items(project_root, now)
         items += user_items
         notes += user_notes
     items.sort(key=lambda item: (item["category"], item["id"]))
-    return items, sorted(set(notes))
+    if protected:
+        notes.append("resume_or_unconfirmed_records_kept")
+    return items, sorted(set(notes)), {**_coverage(sum(protected.values()), project_only=project_only),
+                                       "protected_records": dict(protected)}
 
 
 def _plan_digest(items: list[dict[str, Any]]) -> str:
     return _sha256(_canonical({
         "schema": SCHEMA_PLAN,
-        "items": [[item["category"], item["id"], item["bytes"], item["mtime"]] for item in items],
+        "items": [[item["category"], item["scope"], item["id"], item["bytes"], item["mtime"],
+                   item.get("_record_sha256")] for item in items],
     }))
 
 
@@ -418,7 +502,7 @@ def plan_system_cleanup(archive_root: Path | str, *, now: float | None = None) -
 
     root = archive_services.require_existing_archive_root(archive_root)
     moment = time.time() if now is None else now
-    items, notes = _collect(root, now=moment)
+    items, notes, coverage = _collect(root, now=moment)
     blockers = [] if items else ["system_cleanup_nothing_to_delete"]
     summary = _summary(items)
     return {
@@ -433,6 +517,7 @@ def plan_system_cleanup(archive_root: Path | str, *, now: float | None = None) -
         "bytes_freed_total": sum(item["bytes"] for item in items),
         "categories": summary,
         "kept_notes": notes,
+        **coverage,
         "policy": {
             "runtimes_kept": "the pinned version and the one before it",
             "finished_records_min_age_days": FINISHED_RECORD_MIN_AGE_SECONDS // 86400,
@@ -440,7 +525,8 @@ def plan_system_cleanup(archive_root: Path | str, *, now: float | None = None) -
             "newest_records_kept": KEEP_NEWEST_RECORDS,
             "newest_journals_kept": KEEP_NEWEST_JOURNALS,
             "never_deleted": ["receipts", "approval claims", "credential records", "manifests", "ledgers",
-                              "locks", "open update transactions", "pending update results"],
+                              "locks", "open update transactions", "pending update results",
+                              "migration selections", "recovery and unconfirmed operation records"],
         },
         "recoverable": False,
         "blockers": blockers,
@@ -455,8 +541,10 @@ def plan_system_cleanup(archive_root: Path | str, *, now: float | None = None) -
     }
 
 
-def _delete(item: dict[str, Any]) -> bool:
+def _delete(item: dict[str, Any], finished_results: Collection[str]) -> bool:
     path: Path = item["_path"]
+    if "_record_sha256" in item and _finished_digest(path, item["category"], finished_results) != item["_record_sha256"]:
+        return False
     info = _lstat(path)
     if info is None:
         return True
@@ -500,8 +588,13 @@ def _run_deletions(items: list[dict[str, Any]]) -> tuple[dict[str, dict[str, int
     deleted = {category: {"count": 0, "bytes": 0} for category in CATEGORIES}
     skipped = 0
     freed = 0
+    # Archive results sort before their journals. A skipped result must
+    # retain its journal even if it changed after the approval check.
+    removed_results: set[str] = set()
     for item in items:
-        if _delete(item):
+        if _delete(item, removed_results):
+            if item["category"] == "archive_results":
+                removed_results.add("sha256:" + item["_record_sha256"])
             deleted[item["category"]]["count"] += 1
             deleted[item["category"]]["bytes"] += item["bytes"]
             freed += item["bytes"]
@@ -524,7 +617,7 @@ def approve_system_cleanup(
 
     root = archive_services.require_existing_archive_root(archive_root)
     moment = time.time() if now is None else now
-    items, notes = _collect(root, now=moment)
+    items, notes, coverage = _collect(root, now=moment)
     if not items:
         raise _fail("system_cleanup_nothing_to_delete", effects="none")
     plan_sha = _plan_digest(items)
@@ -545,6 +638,7 @@ def approve_system_cleanup(
         "schema": SCHEMA_RECEIPT, "lifecycle_action": LIFECYCLE_ACTION, "plan_sha256": plan_sha,
         "cleaned_at": cleaned_at, "reviewed_by": reviewed_by, "deleted": deleted,
         "skipped_count": skipped, "bytes_freed": freed, "automatic": False,
+        **coverage,
     }
     if envelope is not None:
         receipt["exact_human_approval"] = envelope
@@ -567,12 +661,13 @@ def approve_system_cleanup(
         "skipped_count": skipped,
         "bytes_freed": freed,
         "kept_notes": notes,
+        **coverage,
         "receipt_relative_path": receipt_relative if receipt_written else None,
         "recoverable": False,
         "blockers": [] if complete else ["system_cleanup_items_in_use_skipped"],
         "next_safe_actions": (
             [] if complete else
-            ["Some items were in use (for example a program still had a file open) and were left; rerun --dry-run later to delete them."]
+            ["Check the receipt and skipped count. Review a fresh --dry-run before retrying changed or busy items."]
         ),
         "private_values_echoed": False,
         "local_paths_echoed": False,
@@ -591,7 +686,7 @@ def auto_prune_after_update(project_root: Path | str, *, now: float | None = Non
     try:
         root = Path(project_root)
         moment = time.time() if now is None else now
-        items, notes = _project_items(root, moment)
+        items, notes, coverage = _collect(root, now=moment, project_only=True)
         deleted, skipped, freed = _run_deletions(items)
         return {
             "schema": "wom-kit/system-cleanup-auto-prune/v0.1",
@@ -600,11 +695,12 @@ def auto_prune_after_update(project_root: Path | str, *, now: float | None = Non
             "skipped_count": skipped,
             "bytes_freed": freed,
             "kept_notes": notes,
+            **coverage,
             "local_paths_echoed": False,
         }
     except Exception:  # noqa: BLE001 - pruning never changes the update outcome
         return {"schema": "wom-kit/system-cleanup-auto-prune/v0.1", "deleted_count": 0,
-                "unavailable": True, "local_paths_echoed": False}
+                "unavailable": True, "local_paths_echoed": False, **_coverage(0, project_only=True)}
 
 
 __all__ = [

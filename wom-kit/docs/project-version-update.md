@@ -10,6 +10,15 @@ locked updater may fetch or write. Direct unbound service calls fail before a
 private project read. Collision preserve-relocate and `project-bytecode-repair`
 approval remain fixed closed.
 
+## Slow worktree checks
+
+Reading the line endings of all tracked files can take longer than reading
+the index. Starting in v0.4.77 this Git read can take up to 45 seconds,
+subject to any shorter remaining command budget. A failed read still blocks
+the update. It does not establish that the files changed. Check the reported
+transaction state and any outstanding lock before retrying the preview when
+the project is quiet. Do not remove a lock or change a version pin by hand.
+
 ## v0.4.35 Rewritten Origin Main
 
 The approved fetch is atomic, `--no-tags` and non-forced: `origin/main`

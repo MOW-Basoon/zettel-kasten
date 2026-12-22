@@ -1326,6 +1326,14 @@ def _safe_activity_cleanup_domain_projection(
 
     measurements = payload.get("measurements")
     counts: dict[str, int] = {}
+    if payload.get("schema") == "wom-kit/preserved-staged-cleanup/v1":
+        for label in ("completed_count", "held_count", "planned_copy_count", "recorded_completed_count"):
+            value = payload.get(label)
+            if type(value) is int and 0 <= value <= 10_000_000:
+                counts[label] = value
+        return {"command": "activity-cleanup", "preserved_staged": True, "counts": counts,
+                "ok": payload.get("ok") is True, "state": safe(payload.get("state")),
+                "cause_code": safe(payload.get("reason_code")), "item_codes": []}
     if isinstance(measurements, dict):
         for key in ACTIVITY_CLEANUP_COUNT_KEYS + ACTIVITY_CLEANUP_FOLDER_COUNT_KEYS:
             value = measurements.get(key)
@@ -1358,6 +1366,10 @@ def _activity_cleanup_completed_next_actions(
 ) -> list[str] | None:
     if type(domain) is not dict or domain.get("command") != "activity-cleanup":
         return None
+    if domain.get("preserved_staged") is True:
+        return ["Check the sealed staged selection using activity-cleanup <archive-root> --preserved-staged "
+                "<same folder> --expected-plan-sha256 <selection> --status --format json. "
+                "Preserve held copies. Resume only an interrupted approval."]
     if domain.get("ok") is True:
         return [
             "The activity cleanup reported every selected item completed. Confirm with activity-cleanup <archive-root> --request <same request> --status --format json before closing the activity.",

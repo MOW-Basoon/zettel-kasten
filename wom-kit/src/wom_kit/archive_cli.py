@@ -2975,13 +2975,18 @@ class Doctor:
         # Directory size is not stable across Windows stat APIs, but its
         # volume/file id is.  Bind the unforgeable identity plus metadata used
         # to notice ordinary concurrent directory changes.
+        attributes = int(getattr(value, "st_file_attributes", 0))
+        if stat.S_ISDIR(value.st_mode) and attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+            # Windows can report this extra bit on an empty directory only
+            # while it has no open handle (CPython #126253).
+            attributes &= ~0x10000000
         return (
             int(value.st_dev),
             int(getattr(value, "st_ino", 0) or 0),
             int(value.st_mode),
             int(getattr(value, "st_mtime_ns", 0)),
             int(getattr(value, "st_ctime_ns", 0)),
-            int(getattr(value, "st_file_attributes", 0)),
+            attributes,
         )
 
     @classmethod
@@ -13084,6 +13089,9 @@ def command_system_cleanup(args: argparse.Namespace) -> int:
         else:
             print("WOM system cleanup plan.")
             print(f"State: {plan.get('state')}")
+            print(f"재개·복구용으로 보호한 기록 {plan.get('protected_record_count', 0)}개")
+            for scope in plan.get("not_inspected", []):
+                print(f"검사하지 않은 범위  {scope}")
             for name, row in plan.get("categories", {}).items():
                 if row.get("count"):
                     print(f"- {name}: {row['count']} ({row['bytes']} bytes)")
@@ -13137,6 +13145,9 @@ def command_system_cleanup(args: argparse.Namespace) -> int:
         print_json(result)
     else:
         print("WOM system cleanup.")
+        print(f"재개·복구용으로 보호한 기록 {result.get('protected_record_count', 0)}개")
+        for scope in result.get("not_inspected", []):
+            print(f"검사하지 않은 범위  {scope}")
         print(f"State: {result.get('state')}; deleted {result.get('deleted_count', 0)}; "
               f"{result.get('bytes_freed', 0)} bytes freed")
     return 0 if result.get("ok") else 1
@@ -24534,6 +24545,12 @@ def command_activity_cleanup_result(args: argparse.Namespace) -> dict[str, Any]:
         reporter = CommandProgressReporter(bool(getattr(args, "progress", True)), label="activity-cleanup",
             stage_order=("activity-cleanup-inventory", "activity-cleanup-hash", "activity-cleanup-items", "activity-cleanup-directories"),
             progress_log_path=getattr(args, "progress_log", None))
+        if getattr(args, "preserved_staged", None) is not None:
+            from . import staged_cleanup
+            writer_entered = bool(args.approve or args.resume)
+            return staged_cleanup.run(args, _active_journal_progress(reporter), _execute_exact_human_approved_write)
+        if any(getattr(args, key, None) is not None for key in ("retained_migration_folder", "staged_selection_sha256", "deferred")):
+            raise activity_cleanup.ActivityCleanupError("staged_cleanup_folder_required")
         inspect_status = bool(getattr(args, "status", False))
         reconcile = bool(getattr(args, "reconcile", False))
         restore_number = getattr(args, "restore_item", None)
@@ -42770,7 +42787,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     activity_cleanup_parser = subcommands.add_parser("activity-cleanup", help="Plan or resume exact activity files through preservation and native cleanup.")
     activity_cleanup_parser.add_argument("archive_root")
-    activity_cleanup_parser.add_argument("--request", required=True, help="Private JSON request with exact files and classification reasons.")
+    activity_input = activity_cleanup_parser.add_mutually_exclusive_group(required=True)
+    activity_input.add_argument("--request", help="Private JSON request with exact files and classification reasons.")
+    activity_input.add_argument("--preserved-staged", help="Archive-relative staging folder. Only remove exact copies backed by a verified managed object and source receipt.")
+    activity_cleanup_parser.add_argument("--retained-migration-folder", help="On preview, also require an independent matching copy under this absolute external folder. Read only.")
+    activity_cleanup_parser.add_argument("--deferred", help="With --preserved-staged preview, keep the deferred entries from the same staged-cleanup-check list.")
+    activity_cleanup_parser.add_argument("--staged-selection-sha256", help="Original staged selection for --restore-item to its original, empty path.")
     activity_cleanup_parser.add_argument("--private-plan-output", help="Create a private exact plan with classifications and reasons outside the archive; never publish this file.")
     activity_cleanup_modes = activity_cleanup_parser.add_mutually_exclusive_group(required=True)
     activity_cleanup_modes.add_argument("--dry-run", action="store_true")
