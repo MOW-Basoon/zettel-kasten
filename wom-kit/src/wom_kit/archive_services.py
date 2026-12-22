@@ -118759,6 +118759,7 @@ def _wom_kit_project_update_git_snapshot_observation(
         arguments: list[str],
         *,
         max_output_bytes: int = WOM_KIT_PROJECT_UPDATE_MAX_GIT_OUTPUT_BYTES,
+        timeout_seconds: float = 10,
     ) -> tuple[bool, int | None, str]:
         # Keep the long-standing scalar call seam so predecessor and fault
         # injection tests can still corrupt exact Git output.  Production fills
@@ -118768,6 +118769,7 @@ def _wom_kit_project_update_git_snapshot_observation(
             mirror_path,
             arguments,
             max_output_bytes=max_output_bytes,
+            timeout_seconds=timeout_seconds,
             runner=runner,
             _observation_sink=sink,
         )
@@ -118809,8 +118811,10 @@ def _wom_kit_project_update_git_snapshot_observation(
     flags_available, flags_return_code, flags_value = probe(
         ["ls-files", "-v", "-z"]
     )
+    # Unlike index-only probes, --eol reads the tracked worktree files.
+    # The shared version deadline still caps the time left for this read.
     eol_available, eol_return_code, eol_value = probe(
-        ["ls-files", "--eol", "-z"]
+        ["ls-files", "--eol", "-z"], timeout_seconds=45
     )
     untracked_available, untracked_return_code, untracked_value = probe(
         ["ls-files", "--others", "--exclude-standard", "-z"]
@@ -141582,7 +141586,9 @@ def _wom_kit_project_version_update_legacy_core_generator(
             )
         ):
             blockers.append(
-                "The project source mirror or a recognized pin changed before the lock boundary; no fetch or project mutation was attempted."
+                "The project source mirror worktree snapshot could not be read safely at the lock boundary; no fetch or project mutation was attempted."
+                if post_lock_snapshot is None or preflight_git_snapshot is None
+                else "The project source mirror or a recognized pin changed before the lock boundary; no fetch or project mutation was attempted."
             )
             release_current_lock_or_raise("blocked")
             return result_payload("blocked")
@@ -141751,7 +141757,9 @@ def _wom_kit_project_version_update_legacy_core_generator(
             )
         ):
             blockers.append(
-                "The project source mirror or a recognized pin changed after fetch but before local mutation."
+                "The project source mirror worktree snapshot could not be read safely after fetch but before local mutation."
+                if before_mutation_snapshot is None
+                else "The project source mirror or a recognized pin changed after fetch but before local mutation."
             )
             release_current_lock_or_raise("blocked")
             return result_payload("blocked")

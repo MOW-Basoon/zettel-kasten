@@ -96,6 +96,41 @@ class GitCappedRunnerTests(unittest.TestCase):
         self.assertTrue(inert)
         self.assertLess(elapsed, 10.0)
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_only_eol_gets_extra_time_and_still_fails_closed(self) -> None:
+        real_run = archive_services._wom_kit_project_update_run_capped
+        observations = []
+
+        def run(command, **options):
+            if "--eol" in command:
+                observations.append(options)
+                archive_services._wom_kit_git_note_failure("timeout")
+                return None
+            if "ls-files" in command:
+                self.assertLessEqual(options["timeout_seconds"], 10)
+            return real_run(command, **options)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            mirror = self.create_repository(Path(temporary))
+            with (
+                archive_services.project_update_git_runner
+                .TrustedProjectUpdateGitRunner.resolve_preapproval() as runner,
+                patch.object(archive_services, "_wom_kit_project_update_run_capped", new=run),
+            ):
+                runner.close_transport_boundary()
+                inspect = archive_services._wom_kit_project_update_git_snapshot_observation
+                normal = inspect(mirror, runner=runner)
+                with archive_services._wom_kit_git_probe_budget(25):
+                    limited = inspect(mirror, runner=runner)
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(observations[0]["timeout_seconds"], 45)
+        self.assertLessEqual(observations[1]["timeout_seconds"], 25)
+        for options, result in zip(observations, (normal, limited)):
+            self.assertEqual(options["max_output_bytes"], archive_services.WOM_KIT_PROJECT_UPDATE_MAX_GIT_OUTPUT_BYTES)
+            self.assertIsNone(result["snapshot"])
+            self.assertEqual(result["state"], "unavailable")
+            self.assertIn("timeout", [probe["failure_kind"] for probe in result["probes"]])
+
     def test_version_and_source_match_paths_use_the_common_capped_runner(self) -> None:
         """Cover both archive-version tags and project source provenance."""
 
