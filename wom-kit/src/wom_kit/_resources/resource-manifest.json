@@ -1,6 +1,6 @@
 {
   "schema": "wom-kit/package-resource-manifest/v0.1",
-  "version": "0.4.77",
+  "version": "0.4.78",
   "source_of_truth": "wom-kit source resource directories",
   "file_count": 180,
   "files": [
@@ -757,8 +757,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/SKILL.md",
       "packaged": "templates/ai-runtime/wom-archive/SKILL.md",
-      "bytes": 11144,
-      "sha256": "1e11dd7eb136ca1449971c208852ab71875901610375b00ff6118d98ed5eb88e"
+      "bytes": 11177,
+      "sha256": "7451f97ba3040c9456a56b380ca9ecdaa2c13cd42157248681502778d86d1bbe"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/capture-draft-and-publication.md",
@@ -769,8 +769,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/credentials-and-sessions.md",
       "packaged": "templates/ai-runtime/wom-archive/references/credentials-and-sessions.md",
-      "bytes": 4924,
-      "sha256": "2f9b2182aff4ee2c2412af255e6b690d52a4b672cfbc21fee483ccc46e9f9f59"
+      "bytes": 7857,
+      "sha256": "415a604452470cc31b0b76dbead301064f94a9bed36fe726774859b366add52d"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/developer-letters.md",
@@ -787,8 +787,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/long-operations-and-updates.md",
       "packaged": "templates/ai-runtime/wom-archive/references/long-operations-and-updates.md",
-      "bytes": 3545,
-      "sha256": "7ec958076be88077ee9f45e08eba8c335061cbdd24eb6ed1160e190b29a4d6a3"
+      "bytes": 3761,
+      "sha256": "24909c77cd604ebdc8cf7cb153d55d6e4c93381034423ceca57aaa3634d7e3d3"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/models-and-reasoning.md",
@@ -799,8 +799,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/operator-contract.md",
       "packaged": "templates/ai-runtime/wom-archive/references/operator-contract.md",
-      "bytes": 77303,
-      "sha256": "99ddda85cef01f7a90159d4aa17763323463013a3d2d855890738016030b4609"
+      "bytes": 77311,
+      "sha256": "04cd58809543101e9813851faddaf7ef57d9e681b8b27138aee9c0f93583d351"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/reading-memory-and-revision.md",
@@ -1079,10 +1079,10 @@
       "sha256": "d619dc26af3216498c8392dfe838b0fe752d4bad9da998a58ca682d668fc510c"
     },
     {
-      "source": "docs/releases/v0.4.77.md",
-      "packaged": "release-notes/v0.4.77.md",
-      "bytes": 1883,
-      "sha256": "88076b442b689edef6fdb70de084ae50698b586c2d600edf457c68849e589cfe"
+      "source": "docs/releases/v0.4.78.md",
+      "packaged": "release-notes/v0.4.78.md",
+      "bytes": 3674,
+      "sha256": "ea781ca47099ab9fe1ffea5eecb4c5dc68862ccf6c51743638caa38cfa938742"
     }
   ]
 }

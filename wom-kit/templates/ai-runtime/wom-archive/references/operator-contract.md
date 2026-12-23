@@ -145,7 +145,7 @@ archive project-version-update <project-or-archive-root> --target vX.Y.Z --dry-r
 ```
 
 `project-version-update --approve` runs under exact human approval: one
-native dialog, or none under a valid limited/allow_all session grant. Editor
+native dialog, or none when the current grant covers `project_version_update`. Editor
 quiescence and affirmation flags are required inputs, not a substitute for
 that approval.
 
@@ -532,7 +532,7 @@ minting, or cleanup.
 
 Object-storage plans and audits remain available. `object-storage-upload`
 (v0.4.33) and `object-storage-adopt-existing` write under exact human approval:
-one native dialog, or none under a valid limited/allow_all session grant.
+one native dialog, or none when the current grant covers that operation.
 `prehashed-objet-ledger` approval stays fixed closed. `object-storage-upload-evidence`
 and `object-storage-wom-location-reconcile` were removed in v0.4.40; use upload or
 adopt-existing, which verify the remote bytes. Do not present removed commands

@@ -142,9 +142,8 @@ def _resolved_session_permission(archive_root, session_permission, context):
         return None, reason
     # Full access already covers reviewed operation warnings. Preserve the
     # warning evidence and domain validation, without adding another dialog.
-    if grant.mode != permission.MODE_ALLOW_ALL and permission.grant_blocking_warnings(context.warning_codes):
-        return None, "work_session_grant_warning_review_required"
-    return (grant, None) if grant.permits(context.operation) else (None, None)
+    reason = permission.operation_refusal(grant, context.operation, context.warning_codes)
+    return (grant, None) if reason is None else (None, reason)
 
 
 def _session_presenter_with_key(

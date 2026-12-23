@@ -29,7 +29,10 @@ timeouts, and recovery.
   mutation path must fail closed without writing.
 - No MCP control, daemon, queue, background launcher, force kill, lock deletion,
   or automatic rollback exists.
-- Preview updates. During Windows approval, pause other Git writers and require
+- Preview updates. Check `permission_summary.operation_checks.project_version_update`
+  for this conversation. Keep the same three refs in the updating process.
+  If covered, proceed without repeating the execution question in chat.
+  During Windows approval, pause other Git writers and require
   reviewer plus `--affirm-external-writers-quiescent`. After completion, a new
   process must prove `archive version` agreement; this does not prove remote
   release freshness.

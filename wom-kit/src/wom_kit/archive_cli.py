@@ -12129,6 +12129,13 @@ def _command_project_version_update_core(
         except (OSError, UnicodeError):
             pass
 
+    # Project and archive entry points must inspect the same approval root.
+    # Keep this process's observations out of stored outputs and resume proofs.
+    if not write_requested:
+        from .work_session_permission_summary import project_update_preview_scope
+        scope = project_update_preview_scope(inspection_root, display_result)
+        if scope is not None:
+            display_result["permission_summary"] = scope
     terminal_output_observed = True
     if args.format == "json":
         terminal_output_observed = best_effort_terminal_json(display_result)
@@ -12137,6 +12144,10 @@ def _command_project_version_update_core(
             "Project WOM-kit version update: "
             + str(display_result.get("status") or "unknown")
         )
+        if not write_requested and scope is not None:
+            terminal_output_observed = best_effort_terminal_print(
+                scope["message_ko"]
+            ) and terminal_output_observed
         target = display_result.get("target") if isinstance(display_result.get("target"), dict) else {}
         source = display_result.get("source_mirror") if isinstance(display_result.get("source_mirror"), dict) else {}
         runtime = display_result.get("runtime") if isinstance(display_result.get("runtime"), dict) else {}
@@ -31508,23 +31519,33 @@ def command_mint_zettel(args: argparse.Namespace) -> int:
     progress_callback = reporter.progress if progress_enabled else None
     reporter.start()
     try:
+        archive_root = Path(args.archive_root)
+        preview = archive_services.mint_zettel_dry_run(
+            archive_root,
+            zettel_id=args.zettel_id,
+            relative_path=args.path,
+            affirmations=affirmations,
+            progress_callback=progress_callback,
+        )
+        expected_review = getattr(args, "expected_content_review_sha256", None)
+        if expected_review is not None and (
+            not re.fullmatch(r"[0-9a-fA-F]{64}", expected_review)
+            or expected_review.lower() != preview.get("content_review_sha256")
+        ):
+            reporter.finish()
+            return _mint_cli_error(
+                args,
+                reason_code="mint_content_review_sha256_mismatch",
+                message="The previous content review does not match the current draft or review requirements.",
+                progress_summary=reporter.summary(),
+                next_safe_actions=[
+                    "Run mint-zet --dry-run without earlier answers or --expected-content-review-sha256. "
+                    "Review the current draft and obtain fresh answers before passing --affirm."
+                ],
+            )
         if args.dry_run:
-            result = archive_services.mint_zettel_dry_run(
-                Path(args.archive_root),
-                zettel_id=args.zettel_id,
-                relative_path=args.path,
-                affirmations=affirmations,
-                progress_callback=progress_callback,
-            )
+            result = preview
         else:
-            archive_root = Path(args.archive_root)
-            preview = archive_services.mint_zettel_dry_run(
-                archive_root,
-                zettel_id=args.zettel_id,
-                relative_path=args.path,
-                affirmations=affirmations,
-                progress_callback=progress_callback,
-            )
             if preview.get("ok") is not True:
                 reporter.finish()
                 return _mint_cli_error(
@@ -31686,14 +31707,24 @@ def command_mint_zettel(args: argparse.Namespace) -> int:
         relative_path=args.path if args.dry_run else None)
 
     if args.dry_run:
+        from .work_session_permission_summary import preview_scope
+        result = {**result, "permission_summary": preview_scope(
+            archive_root, ExactHumanApprovalOperation.mint_zet,
+            warnings=operation_approval_binding._warning_codes(result.get("warnings")),
+        )}
         if args.format == "json":
             print_json(result)
         else:
+            print(result["permission_summary"]["message_ko"])
             print(f"Dry-run mint for {result.get('zettel_id') or result['draft_path']}")
             print(f"Draft path: {result['draft_path']}")
             print(f"Proposed canonical path: {result['proposed_canonical_path']}")
             print(f"Proposed mint receipt path: {result['proposed_mint_receipt_path']}")
             print(f"Proposed draft snapshot path: {result['proposed_draft_snapshot_path']}")
+            if result.get("content_review_sha256"):
+                print(f"Content review SHA-256: {result['content_review_sha256']}")
+                for item, reason in result["content_review"]["review_reasons"].items():
+                    print(f"- {item}: {reason}")
             if result.get("checklist"):
                 print("Checklist:")
                 for item in result["checklist"]:
@@ -34611,7 +34642,8 @@ def command_work_session(args: argparse.Namespace) -> int:
         return 1
     if resolved["mode"] != "read_only_query":
         if (args.ref is not None or args.workstream_ref is not None or args.cursor is not None
-                or args.kind != "session" or args.page_size != 20 or getattr(args, "caller_status", False)):
+                or args.kind != "session" or args.page_size != 20 or getattr(args, "caller_status", False)
+                or getattr(args, "check_operation", None) is not None):
             print_json(management_failure("work_session_request_invalid"))
             return 1
         try:
@@ -34623,6 +34655,7 @@ def command_work_session(args: argparse.Namespace) -> int:
             args.archive_root, action=args.action, **flags, client_app_ref=args.client_app_ref,
             task_route_ref=args.task_route_ref, work_session_ref=args.work_session_ref,
             target_app_ref=args.target_app_ref, request=request,
+            expect_permission_mode=getattr(args, "expect_permission_mode", None),
             progress=(lambda event: print("[wom] work-session: " + (
                 "rechecking state" if event.get("stage") == "writer_acquired_revalidation_required"
                 else "waiting for writer"), file=sys.stderr, flush=True))
@@ -34631,7 +34664,7 @@ def command_work_session(args: argparse.Namespace) -> int:
         print_json(result)
         return 0 if result.get("ok") else 1
     if (args.request_stdin or args.task_route_ref is not None or args.work_session_ref is not None
-            or args.target_app_ref is not None):
+            or args.target_app_ref is not None or getattr(args, "expect_permission_mode", None) is not None):
         print_json(management_failure("work_session_request_invalid"))
         return 1
     try:
@@ -34640,6 +34673,7 @@ def command_work_session(args: argparse.Namespace) -> int:
             client_app_ref=args.client_app_ref, workstream_ref=args.workstream_ref,
             page_size=args.page_size, cursor=args.cursor,
             caller_status=getattr(args, "caller_status", False),
+            check_operations=getattr(args, "check_operation", None),
         )
     except WorkSessionQueryError as error:
         result = {"ok": False, "schema": "wom-kit/work-session-query/v1",
@@ -47679,6 +47713,11 @@ def build_parser() -> argparse.ArgumentParser:
     mint.add_argument("--approve", action="store_true", help="Actually mint after dry-run gates pass.")
     mint.add_argument("--reviewed-by", help="Reviewer id required for real minting, e.g. person:me.")
     mint.add_argument(
+        "--expected-content-review-sha256",
+        help="When reusing explicit answers via --affirm, supply the earlier dry-run's content_review_sha256. "
+        "A changed draft or review basis requires fresh review before approval.",
+    )
+    mint.add_argument(
         "--expected-source-fidelity-plan-sha256",
         help=(
             "Exact current source-fidelity plan SHA-256 returned by mint-zet "
@@ -50358,6 +50397,8 @@ def build_parser() -> argparse.ArgumentParser:
     work_session.add_argument("--action", choices=["list", "inspect", "register-app", "request-init", "create", "claim", "pause", "resume", "complete", "handoff", "accept", "recover", "set-permission-mode"], default="list")
     work_session.add_argument("--kind", choices=["app", "workstream", "session"], default="session")
     work_session.add_argument("--ref", help="Opaque reference to inspect.")
+    work_session.add_argument("--check-operation", action="append", help="With inspect --caller-status, check a planned operation such as mint_zet or project_version_update. Repeat for several.")
+    work_session.add_argument("--expect-permission-mode", help="Guard a new set-permission-mode preview or approval against a different requested mode. For all operations in this conversation use allow_all with an empty operations list.")
     work_session.add_argument("--caller-status", action="store_true", help="With inspect: compare this process's session grant and runtime without granting authority; omit --ref to inspect the current caller.")
     work_session.add_argument("--client-app-ref", help="Explicit registered app for management, or query filter.")
     work_session.add_argument("--workstream-ref", help="Filter listed sessions by their workstream reference.")

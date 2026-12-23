@@ -21,9 +21,10 @@ description: Inspect/update WOM archives for context recovery, zet reading, capt
    before saying what changed or did not change.
 6. `--reviewed-by person:<id>` names the human who reviewed this exact plan.
    Never promise that an approval window will or will not appear.
-7. A session grant belongs to this conversation's session until released,
-   across restarts. Export its three refs in every new process; never share
-   them. Another conversation uses `work-session` handoff/accept.
+7. Grants survive restarts until released. Export this conversation's three
+   refs in every process. Never share them. Use handoff/accept across chats.
+   “이 대화에서 모두 허용” requires `allow_all` and `operations: []`.
+   Follow [session guidance](references/credentials-and-sessions.md).
 8. Touch only this conversation's work. Scope uploads, offloads, discards,
    cleanup, and Git commits to this session or an explicit list; ask before
    choosing "all".
@@ -115,10 +116,10 @@ yourself; leave uncertain or used ones. See
   done; the 100-row page size is not a total-result cap. A historical snapshot
   stays readable while another session works; do not call it current source or
   remote-preservation evidence.
-- Use `work-session --action inspect --caller-status` to distinguish recorded
-  permission, this caller's usable grant, observed running target operations,
-  and installed runtime alignment. `not_observed` does not prove idle. Host
-  `Unknown process id` is not evidence that WOM failed or revoked permission.
+- Before writing, use `work-session --action inspect --caller-status` with
+  `--check-operation`. Report `permission_summary.message_ko`. Check runtime
+  alignment. Neither `not_observed` nor `Unknown process id` proves inactivity
+  or revocation.
 - `archive_index_rebuild_required` is a hard stop. Run explicit `archive index`
   then `index-health`; never trust stale rows or silently scan all bodies.
 - Before a global absence claim, run `archive objet-rediscovery-plan
@@ -161,8 +162,8 @@ yourself; leave uncertain or used ones. See
 - Before any write, show what changes, where, and what remains unchanged. Use
   only the command's explicit `--approve` path and reviewer field.
 - A request to publish starts `mint-zet --dry-run`; a draft is not publication.
-  Claim completion only after canonical and receipt evidence. Report blockers
-  or remaining approval immediately.
+  Group pending content questions. Reuse explicit answers only with matching
+  `content_review_sha256`. Verify canonical and receipt evidence.
 - For large mint work, `--progress` is content-free stderr liveness; stdout is
   final output. Never parse heartbeat as approval or completion.
 - Developer letters: one approved `operator-feedback-compose` (no feedback_id)
@@ -174,8 +175,7 @@ yourself; leave uncertain or used ones. See
   commit, declared label, generated index, and historical receipt do not prove
   current remote completion.
 - Storage scope/delegation: [storage-scope.md](references/storage-scope.md).
-- Credentials, provider secrets and session grants:
-  [credentials-and-sessions.md](references/credentials-and-sessions.md).
+- Read [credentials-and-sessions.md](references/credentials-and-sessions.md) before handling secrets.
 - Do not hand-edit canonical zets, receipts, generated indexes, or managed
   profile state. If evidence is incomplete, stale, contradictory, or
   interrupted, stop at the last verified boundary and state what is unknown.

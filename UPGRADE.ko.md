@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.78 이 대화에서 허용한 작업 확인하기
+
+zet 발행이나 프로젝트 업데이트 전에 적용된 권한을 확인하세요. 일부 허용은 선택한 작업에만 적용됩니다. 글에 별도 검토가 필요하면 이미 받은 답을 활용하세요. [출시 안내](wom-kit/docs/releases/v0.4.78.md)를 참고하세요.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0478-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.78/wom_kit-0.4.78-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.77 반입을 마친 대기본만 정리하기
 
 staged-cleanup-check에서 보존 상태를 확인한 다음 activity-cleanup --preserved-staged로 정리할 목록과 남겨 둘 사본을 미리 보세요. [정리와 복원 방법](wom-kit/docs/staged-cleanup.ko.md)을 참고하세요.
@@ -17,14 +30,7 @@ $womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scrip
 
 원래 선택값으로 --prepare-migration-locations --dry-run을 실행하세요. 이전에 준비한 목록과 비교하려면 미리보기에서 --previous-ready-selection-sha256을 추가하세요. 위치 확인 후 새로 준비된 사본만 별도로 미리 보고 승인하세요. [재개 절차](wom-kit/docs/migration-offload.ko.md)를 참고하세요.
 
-```powershell
-$womBootstrapNonce = [guid]::NewGuid().ToString("N")
-$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0476-$womBootstrapNonce"
-py -3.12 -m venv $womBootstrapRoot
-$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
-& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.76/wom_kit-0.4.76-py3-none-any.whl"
-& "$womBootstrapRoot\Scripts\archive.exe" --version
-```
+이관 작업 재개 기능은 v0.4.77에 포함되어 출시됐습니다. 위의 최신 버전으로 바로 업데이트하세요.
 
 ## v0.4.75 이관 선택의 원격 위치 등록 이어가기
 

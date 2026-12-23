@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Current v0.4.77 candidate: clean up verified staging copies and retain recovery records (letter 196): a sealed staging list, independent retained copies, individual holds and original-path recovery. [Release scope](releases/v0.4.77.md). Other ongoing requests are not included in this claim.
-Version: v0.4.77 implementation and release scope
+Check which operations this conversation covers before publishing a zet or updating a project.
+Version: v0.4.78 implementation and release scope
 
-Status: v0.4.77 candidate: clean up verified staging copies and retain recovery records (letter 196); [release scope](releases/v0.4.77.md).
+Status: v0.4.78 candidate — Explain conversation permission scope before writing. [Release scope](releases/v0.4.78.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04

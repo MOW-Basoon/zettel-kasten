@@ -107,6 +107,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Action pause/resume/complete with apply starts a state transition; the resume flag instead "
             "continues only the original operation and never creates a new claim or human approval."
             " Completion closes only session metadata, never deleting or cleaning up archive data."
+            " For an explicit request to allow all in this conversation set expect_permission_mode and "
+            "request.permission_mode to allow_all with request.operations empty. Report result.permission_summary.message_ko. "
+            "Check individual operations with work-session inspect --caller-status in the calling CLI process."
         ),
         "annotations": {"readOnlyHint": False, "destructiveHint": False,
                         "idempotentHint": False, "openWorldHint": False},
@@ -124,6 +127,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "task_route_ref": {"type": "string"},
                 "work_session_ref": {"type": "string"},
                 "target_app_ref": {"type": "string"},
+                "expect_permission_mode": {"type": "string", "enum": ["manual", "limited", "allow_all"]},
                 "request": {
                     "type": "object", "additionalProperties": False,
                     "properties": {
@@ -3622,7 +3626,7 @@ def tool_archive_work_session_manage(arguments: dict[str, Any]) -> dict[str, Any
     from .work_session_command import REQUEST_LIMIT_BYTES, dispatch_work_session_management
 
     flags = {"dry_run", "approve", "apply", "resume", "review_original"}
-    refs = {"client_app_ref", "task_route_ref", "work_session_ref", "target_app_ref"}
+    refs = {"client_app_ref", "task_route_ref", "work_session_ref", "target_app_ref", "expect_permission_mode"}
     allowed = {"archive_root", "action", "request", *flags, *refs}
     if (type(arguments) is not dict or any(type(key) is not str for key in arguments)
             or set(arguments) - allowed
@@ -3665,7 +3669,10 @@ def tool_archive_work_session_manage(arguments: dict[str, Any]) -> dict[str, Any
     if not result["ok"]:
         return {"content": [{"type": "text", "text": "Work-session operation could not be completed."}],
                 "structuredContent": result, "isError": True}
-    return tool_success_result("Work-session operation returned; original evidence and current ownership remain distinct.", result)
+    summary = (result.get("result") or {}).get("permission_summary")
+    return tool_success_result(
+        summary["message_ko"] if summary else
+        "Work-session operation returned; original evidence and current ownership remain distinct.", result)
 
 
 def tool_archive_work_session(arguments: dict[str, Any]) -> dict[str, Any]:

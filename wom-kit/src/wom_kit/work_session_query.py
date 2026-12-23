@@ -165,7 +165,7 @@ def _inspect(snapshot, *, kind, reference):
 
 def query_work_sessions(root, *, action="list", kind="session", reference=None,
                         client_app_ref=None, workstream_ref=None, page_size=20, cursor=None,
-                        caller_status=False):
+                        caller_status=False, check_operations=None):
     """Public read service: no native prompt, writes or provider calls.
 
 Opaque filters and cursor are routing data only. Unknown refs are not silently
@@ -174,6 +174,9 @@ treated as an empty project, and all exceptions leave only fixed public codes.
     code = "work_session_query_unavailable"
     try:
         if type(action) is not str or action not in {"list", "inspect"}:
+            raise WorkSessionQueryError()
+        from .work_session_permission_summary import valid_checks
+        if check_operations is not None and (not caller_status or not valid_checks(check_operations)):
             raise WorkSessionQueryError()
         if type(caller_status) is not bool or (caller_status and (action != "inspect" or kind != "session")):
             raise WorkSessionQueryError()
@@ -200,7 +203,8 @@ treated as an empty project, and all exceptions leave only fixed public codes.
         if caller_status:
             from .work_session_caller_status import inspect_caller
             result["caller_status"] = inspect_caller(
-                root, session_ref=reference, session_row=snapshot._document["sessions"][reference])
+                root, session_ref=reference, session_row=snapshot._document["sessions"][reference],
+                check_operations=check_operations)
             # A concurrent revoke must not combine an old registry row with a
             # newer permission result. The command remains an observation only.
             if _capture(root).sha256 != snapshot.sha256:
