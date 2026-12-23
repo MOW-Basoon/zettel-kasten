@@ -1744,6 +1744,18 @@ class CommandProgressReporter:
         if position is None:
             return ""
         parts = [f"stage={position}/{len(self._stage_order)}"]
+        if "staged-operations" in self._stage_positions:
+            description = {
+                "staged-operations": "이전 작업의 종료와 복구 필요 여부 확인",
+                "staged-evidence": "대기본 크기 확인",
+                "staged-migration-copies": "보존할 이관 사본 대조",
+                "activity-cleanup-hash": "파일별 반입 기록과 관리본 대조",
+                "staged-selection": "검토 목록 작성",
+            }.get(stage)
+            if description:
+                parts.append(description)
+                if position < len(self._stage_order):
+                    parts.append(f"이후 {len(self._stage_order) - position}단계")
         if message == "done" and position < len(self._stage_order):
             parts.append(f"next={self._stage_order[position]}")
         return " ".join(parts)
@@ -24554,7 +24566,12 @@ def command_activity_cleanup_result(args: argparse.Namespace) -> dict[str, Any]:
         # Letter 173 B: large previews and approvals hash every selected file;
         # report content-free stages, counts and heartbeats instead of silence.
         reporter = CommandProgressReporter(bool(getattr(args, "progress", True)), label="activity-cleanup",
-            stage_order=("activity-cleanup-inventory", "activity-cleanup-hash", "activity-cleanup-items", "activity-cleanup-directories"),
+            stage_order=(("staged-operations", "manifest", "zettel-references", "staged-walk", "verify",
+                          "staged-evidence", *(("staged-migration-copies",) if args.retained_migration_folder else ()),
+                          "activity-cleanup-hash", "staged-selection")
+                         if getattr(args, "preserved_staged", None) and args.dry_run and not args.restore_item
+                         else ("activity-cleanup-inventory", "activity-cleanup-hash", "activity-cleanup-items",
+                               "activity-cleanup-directories")),
             progress_log_path=getattr(args, "progress_log", None))
         if getattr(args, "preserved_staged", None) is not None:
             from . import staged_cleanup

@@ -20,6 +20,7 @@ from . import archive_services as services
 from . import migration_batch_change_guard as changes
 from . import object_storage_offload as offload
 from . import operation_cancellation, operation_control as operations
+from . import staged_operation_evidence
 
 
 _MANIFEST = "objects/manifests/files.jsonl"
@@ -139,6 +140,7 @@ class EvidenceIndex:
         self._changed = False
         self._ignore = None
         self._resumed = frozenset(resumed_operations)
+        self.review = staged_operation_evidence.Review(root)
         self._receipts = defaultdict(list)
         self._sources = {}
         self._mounted = []
@@ -161,6 +163,12 @@ class EvidenceIndex:
                 self._watch = changes._Watch(changes._api(), root)
             else:
                 self._baseline = _snapshot(root, self._ignore)
+            self._blocked = "staged_operation_evidence_unavailable"
+            self._review_operations()
+            if self.review.holds:
+                if all(item["reason_code"] != "unreadable_journal" for item in self.review.holds):
+                    self._blocked = "staged_unfinished_operation"
+                return
             self._load(relative)
         except _IO_ERRORS:
             pass
@@ -190,9 +198,13 @@ class EvidenceIndex:
                     if path == self._ignore:
                         continue
                     relative = path.relative_to(self.root)
-                    if any(relative.is_relative_to(p) or (action != 3 and p.is_relative_to(relative))
-                           for p in _GUARDED):
+                    if (any(relative.is_relative_to(p) or (action != 3 and p.is_relative_to(relative))
+                            for p in _GUARDED)
+                            or path in self.review.watched
+                            or (action != 3 and any(p.is_relative_to(path) for p in self.review.watched))):
                         self._changed = True
+            if not self.review.unchanged():
+                self._changed = True
         except _IO_ERRORS:
             self._changed = True
         return not self._changed
@@ -214,6 +226,9 @@ class EvidenceIndex:
             if isinstance(source, str) and Path(source).is_relative_to(folder):
                 self._claims[Path(source)] += 1
         self._dependencies = _Dependencies(set(self._claims))
+        for path in self.review.protected:
+            if path.is_relative_to(self.folder):
+                self._dependencies.held[path.relative_to(self.root)] = "staged_migration_dependency"
         self._blocked = "staged_capture_receipts_unavailable"
         _, _, _, complete, authorities = services._staged_cleanup_outer_receipt_links(
             self.root, archive_id=archive_id, on_valid_item=self._capture,
@@ -225,7 +240,12 @@ class EvidenceIndex:
         self._blocked = "staged_links_unavailable"
         self._notes()
         self._blocked = "staged_operation_evidence_unavailable"
-        if self._pending():
+        try:
+            unknown_intent = self._pending_intent()
+        except _IO_ERRORS:
+            unknown_intent = True
+        if unknown_intent:
+            self.review.hold(None, "unverified_local_intent")
             self._blocked = "staged_unfinished_operation"
             return
         self._blocked = None
@@ -317,28 +337,44 @@ class EvidenceIndex:
                 raise ValueError("Invalid source root")
             self._mounted.append(path.resolve())
 
-    def _pending(self):
-        # Operation journals carry opaque targets. If an unfinished writer
-        # cannot be narrowed safely, no copy is eligible for this pass.
-        for path in operations._bounded_operation_journal_paths(self.root):
-            if path == self._ignore:
+    def _review_operations(self):
+        # Check the whole archive once before reading candidate bytes. Only
+        # a terminal output with separately verified effects can narrow a hold.
+        try:
+            cancelled = set()
+            journals = operations._bounded_operation_journal_paths(self.root, cancellation_refs=cancelled)
+        except _IO_ERRORS:
+            self.review.hold(None, "unreadable_journal")
+            return
+        for ref in sorted(cancelled):
+            self.review.hold(ref, "operation_cancel_record")
+        for path in journals:
+            if path == self._ignore or "op:sha256:" + path.stem in cancelled:
                 continue
-            record = operations._read_journal(path, self.root)[-1]
-            if record["terminal"] and not record.get("recovery_required"):
+            try:
+                record = operations._read_journal(path, self.root)[-1]
+            except _IO_ERRORS:
+                self.review.hold("op:sha256:" + path.stem, "unreadable_journal")
                 continue
-            if record["operation_kind"] in {"archive_index", "archive_index_health", "staged_cleanup_check"}:
+            kind = record["operation_kind"]
+            if record["terminal"] and not record.get("recovery_required") and kind != "object_storage_offload":
                 continue
-            # A process can die before writing its terminal event. Only a
-            # verified approval for this selection may identify an earlier
-            # attempt. Neither a stale heartbeat nor a matching command is
-            # enough to make an unrelated writer safe to ignore.
-            if record["operation_kind"] == "activity_cleanup":
-                from .staged_cleanup import recovered
+            if kind in {"archive_index", "archive_index_health", "staged_cleanup_check"}:
+                continue
+            ref = record.get("operation_ref")
+            try:
+                # Keep the exact, authenticated interrupted-cleanup exception.
+                if kind == "activity_cleanup":
+                    from .staged_cleanup import recovered
 
-                binding = (record["operation_ref"], record["run_id"], record["control_digest"])
-                if binding in self._resumed or recovered(self.root, binding):
-                    continue
-            return True
+                    binding = (ref, record["run_id"], record["control_digest"])
+                    if binding in self._resumed or recovered(self.root, binding):
+                        continue
+                self.review.reconcile(record)
+            except _IO_ERRORS:
+                self.review.hold(ref, "unverified_operation_evidence")
+
+    def _pending_intent(self):
         for name in (activity.ROOT, activity.LEGACY_ROOT):
             for path in _walk(self.root / name):
                 if path.name != "intent.json":
@@ -351,6 +387,12 @@ class EvidenceIndex:
                     return True
                 if journal.read("completed") is not None:
                     continue
+                if intent["activity_id"] != path.parent.name:
+                    return True
+                # The original item may live outside the archive, while an
+                # unfinished capture still needs its own internal staging tree.
+                pending = Path("staging/incoming") / ("activity-" + intent["activity_id"])
+                self._dependencies.held[pending] = "staged_unfinished_operation"
                 for item in intent["items"]:
                     target = Path(item["path"])
                     if not target.is_absolute() or ".." in target.parts:

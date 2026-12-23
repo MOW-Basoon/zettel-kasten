@@ -129270,6 +129270,7 @@ def _project_update_resume_active_legacy_recovery(
                 _legacy_recovery_control=control,
             )
             try:
+                state.progress_callback = progress_callback
                 fresh_binding = project_version_update_approval_binding(
                     state.prepared_preview
                 )
@@ -135878,6 +135879,17 @@ def _project_update_report_stage(
         return
 
 
+# Public progress names are independent of private component refs and paths.
+_PROJECT_UPDATE_COMPONENT_STAGES = {
+    "source": "checkout-release",
+    "runtime": "install-runtime",
+    "launcher": "write-launcher",
+    "non_active_pin": "write-pins",
+    "receipt": "write-receipt",
+    "active_pin": "activate-version",
+}
+
+
 def _project_update_durable_writer(
     state: _ProjectVersionUpdateDurableApprovalState,
     claim: _ClaimedExactHumanApproval,
@@ -135976,6 +135988,10 @@ def _project_update_durable_writer(
                 state.runtime_cleanup_capsule = None
                 state.runtime_cleanup_terminal_evidence = None
             continue
+        progress_stage = _PROJECT_UPDATE_COMPONENT_STAGES.get(
+            component.role, "durable-write"
+        )
+        _project_update_report_stage(state, progress_stage, "start")
         intended = any(
             item.phase == component.role
             and item.stage == "intent"
@@ -136014,7 +136030,9 @@ def _project_update_durable_writer(
             )
             state.runtime_cleanup_capsule = None
             state.runtime_cleanup_terminal_evidence = None
+        _project_update_report_stage(state, progress_stage, "done")
 
+    _project_update_report_stage(state, "verify-update", "start")
     checkpoints = state.transaction.inspect().journal.verified_prefix
     if not any(item.phase == "domain_committed" for item in checkpoints):
         state.transaction.append(
@@ -136033,6 +136051,7 @@ def _project_update_durable_writer(
     state.terminal_domain_result = _project_update_privacy_safe_domain_result(
         result
     )
+    _project_update_report_stage(state, "verify-update", "done")
     return result
 
 
@@ -136042,6 +136061,7 @@ def _project_update_succeeded_claim_finalizer(
 ) -> None:
     """Finish the authenticated journal tail, exact unlock, then cleanup."""
 
+    _project_update_report_stage(state, "finalize-update", "start")
     if not _project_update_terminal_execution_lease_is_held(state):
         raise ArchiveServiceError(
             "project_version_update_terminal_execution_boundary_unknown"
@@ -136123,7 +136143,9 @@ def _project_update_succeeded_claim_finalizer(
         )
     inspection = state.transaction.inspect()
     head = inspection.journal.verified_prefix[-1]
+    _project_update_report_stage(state, "finalize-update", "done")
     if head.phase == "ready_to_unlock":
+        _project_update_report_stage(state, "release-update-lock", "start")
         live_component_sha256 = _project_update_live_component_sha256(
             state
         )
@@ -136150,6 +136172,8 @@ def _project_update_succeeded_claim_finalizer(
             live_component_sha256=live_component_sha256,
             lock_release_result=release,
         )
+        _project_update_report_stage(state, "release-update-lock", "done")
+    _project_update_report_stage(state, "verify-update-completion", "start")
     inspection = state.transaction.inspect()
     head = inspection.journal.verified_prefix[-1]
     if head.phase == "lock_released":
@@ -136199,12 +136223,16 @@ def _project_update_succeeded_claim_finalizer(
     # succeeded claim and exact transaction are still open. It is never
     # reconstructed from a cleanup tombstone or proof in a later process.
     state.terminal_update_verified = True
+    _project_update_report_stage(state, "verify-update-completion", "done")
+    _project_update_report_stage(state, "cleanup-update", "start")
     state.transaction_cleanup_completed = state.transaction.exact_cleanup(
         cleanup_authority_sha256=(
             legacy_cleanup_authority
             or state.terminal_handoff_sha256
         )
     )
+    if state.transaction_cleanup_completed:
+        _project_update_report_stage(state, "cleanup-update", "done")
 
 
 def _project_update_finalize_legacy_recovery_success(

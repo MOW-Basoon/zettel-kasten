@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.79 - 2026-12-23
+
+- Verify bound migration outputs before hashing staged copies, preserve pending recovery paths and report blocked operations privately. Show progress during copy comparison and project updates. See the [release notes](wom-kit/docs/releases/v0.4.79.md).
+
 ## v0.4.78 - 2026-12-23
 
 - Check the applied conversation permissions before writing and distinguish execution approval from review of a zet's text. Existing grants retain their scope. See the [release notes](wom-kit/docs/releases/v0.4.78.md).

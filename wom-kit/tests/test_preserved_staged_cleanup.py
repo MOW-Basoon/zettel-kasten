@@ -28,6 +28,8 @@ class PreservedStagingTests(unittest.TestCase):
         self.folder.mkdir(parents=True)
         self.other.mkdir()
         self.proof = Mock()
+        self.proof.review.holds = []
+        self.proof.review.proofs = {}
         self.proof.check.return_value = (None, "receipt")
         self.proof.unchanged.return_value = True
         self.documents = {}

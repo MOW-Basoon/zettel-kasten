@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.79 Verify previous operations before cleanup
+
+Inspect the private review list for blocked operations. Review the exact staged copies before approving cleanup. See the [release notes](wom-kit/docs/releases/v0.4.79.md).
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0479-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.79/wom_kit-0.4.79-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.78 Check the permission scope of this conversation
 
 Check the applied mode before publishing a zet or updating the project. A limited grant covers only the selected operations. Review the text separately when needed. [Release notes](wom-kit/docs/releases/v0.4.78.md).
@@ -17,14 +30,7 @@ $womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scrip
 
 First run staged-cleanup-check. Then preview activity-cleanup --preserved-staged to see exactly which copies can be removed. Review the private list and verify the expected bytes before approval. [Instructions](wom-kit/docs/staged-cleanup.ko.md).
 
-```powershell
-$womBootstrapNonce = [guid]::NewGuid().ToString("N")
-$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0477-$womBootstrapNonce"
-py -3.12 -m venv $womBootstrapRoot
-$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
-& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.77/wom_kit-0.4.77-py3-none-any.whl"
-& "$womBootstrapRoot\Scripts\archive.exe" --version
-```
+Use the current version above to update directly.
 
 ## v0.4.76 Resume a partial migration cleanup
 

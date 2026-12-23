@@ -1,6 +1,6 @@
 {
   "schema": "wom-kit/package-resource-manifest/v0.1",
-  "version": "0.4.78",
+  "version": "0.4.79",
   "source_of_truth": "wom-kit source resource directories",
   "file_count": 180,
   "files": [
@@ -823,8 +823,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/storage-scope.md",
       "packaged": "templates/ai-runtime/wom-archive/references/storage-scope.md",
-      "bytes": 11579,
-      "sha256": "f7172355dd3854527456115b9f9977ae90cc8bcdfd46a961df36070f546d659f"
+      "bytes": 12076,
+      "sha256": "fcfb0a2a0b787fc53537198bfc015e888af36af6a875a2facc4dcb7da0438dc3"
     },
     {
       "source": "templates/company/AGENTS.md",
@@ -1079,10 +1079,10 @@
       "sha256": "d619dc26af3216498c8392dfe838b0fe752d4bad9da998a58ca682d668fc510c"
     },
     {
-      "source": "docs/releases/v0.4.78.md",
-      "packaged": "release-notes/v0.4.78.md",
-      "bytes": 4134,
-      "sha256": "317d3fb857d8168a87d5b0970b7cdc5223a222b42a8d85bf8a457cb9bda2cc61"
+      "source": "docs/releases/v0.4.79.md",
+      "packaged": "release-notes/v0.4.79.md",
+      "bytes": 3157,
+      "sha256": "b598a6379c125f5738d1059bb441968ad611fc6ffa8fc5537f7a89fd198555d2"
     }
   ]
 }

@@ -140,7 +140,10 @@ COMMAND_STAGES = {
     "object-storage-adopt-existing": frozenset({"starting", "preparation", "approval", "remote-io", "verification", "recording", "unknown"}),
     "activity-cleanup": frozenset({"starting", "preparation", "approval", "remote-io", "verification", "recording", "unknown",
                                    "activity-cleanup-inventory", "activity-cleanup-hash", "activity-cleanup-skip-completed",
-                                   "activity-cleanup-items", "activity-cleanup-directories"}),
+                                   "activity-cleanup-items", "activity-cleanup-directories",
+                                   "staged-operations", "staged-evidence", "staged-migration-copies",
+                                   "staged-selection", "manifest", "zettel-references", "staged-walk",
+                                   "verify", "source-hash", "store-hash"}),
     "object-storage-cleanup": frozenset({"starting", "preparation", "approval", "remote-io", "verification", "recording", "unknown",
                                          "object-storage-cleanup-keys"}),
     "object-storage-restore": frozenset({"starting", "preparation", "approval", "remote-io", "verification", "recording", "unknown"}),
@@ -162,6 +165,8 @@ COMMAND_STAGES = {
             "post-claim-revalidate",
             "approval-bound",
             "durable-write",
+            "install-runtime", "write-launcher", "activate-version", "verify-update",
+            "finalize-update", "release-update-lock", "verify-update-completion", "cleanup-update",
             "checkout-release",
             "write-pins",
             "write-receipt",
@@ -2546,7 +2551,7 @@ def _read_journal(path: Path, root: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _bounded_operation_journal_paths(root: Path) -> list[Path]:
+def _bounded_operation_journal_paths(root: Path, *, cancellation_refs: set[str] | None = None) -> list[Path]:
     paths: list[Path] = []
     observed_entries = 0
     observed_bytes = 0
@@ -2586,6 +2591,12 @@ def _bounded_operation_journal_paths(root: Path) -> list[Path]:
                     raise OperationControlError(
                         "operation_terminal_delivery_scan_unavailable"
                     ) from None
+                # The staging gate blocks these sidecars even if the associated
+                # journal is gone. Other callers still require only journals.
+                if cancellation_refs is not None and (cancel := re.fullmatch(
+                        r"([0-9a-f]{64})\.cancel(?:-ack)?\.json", entry.name)):
+                    cancellation_refs.add("op:sha256:" + cancel[1])
+                    continue
                 if (
                     stat.S_ISLNK(observed.st_mode)
                     or _is_reparse(observed)
@@ -3407,6 +3418,20 @@ def inspect_operation(
     *,
     action: str = "status",
 ) -> dict[str, Any]:
+    return _inspect_operation(control_root, operation_ref, action=action)
+
+
+def _inspect_operation(
+    control_root: Path | str,
+    operation_ref: str,
+    *,
+    action: str = "status",
+    private_matches: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Use one checked read for status and any in-process domain verification.
+
+    Private paths and payloads are never part of the returned status.
+    """
     result = _control_base(str(operation_ref or ""), action)
     try:
         operation_hex = _operation_hex(operation_ref)
@@ -3454,6 +3479,7 @@ def inspect_operation(
                 root_ref=str(latest["root_ref"]),
                 output_ref=str(latest["output_ref"]),
                 command=KIND_COMMANDS[str(latest["operation_kind"])],
+                _include_private=private_matches is not None,
                 expected_sha256=(
                     str(latest["result_sha256"])
                     if latest["result_available"]
@@ -3636,6 +3662,8 @@ def inspect_operation(
             result["blockers"].append("operation_cancel_request_invalid")
     if durability_flush_attempted:
         result["dry_run"] = False
+    if private_matches is not None and artifact_match is not None:
+        private_matches.append(artifact_match)
     if state == "running_observed":
         result["next_safe_actions"] = [
             "Wait for the same operation; do not start a duplicate writer and do not treat a caller timeout as cancellation."

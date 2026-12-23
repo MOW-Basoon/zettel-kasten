@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Check which operations this conversation covers before publishing a zet or updating a project.
-Version: v0.4.78 implementation and release scope
+Check prior operations before reviewing individual staged copies for cleanup.
+Version: v0.4.79 implementation and release scope
 
-Status: v0.4.78 candidate — Explain conversation permission scope before writing. [Release scope](releases/v0.4.78.md).
+Status: v0.4.79 candidate — Verify finished operations before staged cleanup. [Release scope](releases/v0.4.79.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04
