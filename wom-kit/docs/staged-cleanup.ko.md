@@ -4,7 +4,7 @@ Windows의 같은 사용자와 같은 아카이브에서 시작하세요. 아래
 
 ## 1. 보존 상태와 실제 정리 대상을 구분해서 확인하기
 
-먼저 이전 작업의 종료 상태를 확인하고 확인되지 않은 무결성 오류는 조사하세요. 동일한 내용의 세 벌이 있다면 아래 예시처럼 이관 폴더를 지정하세요. 외부 폴더는 대조할 자료만 들어 있는 폴더를 고르세요. 검사량에 따라 시간이 걸립니다.
+이전 작업에서 무결성 오류가 발생했다면 먼저 원인을 조사하세요. 동일한 내용의 세 벌이 있다면 아래 예시처럼 이관 폴더를 지정하세요. 외부 폴더는 대조할 자료만 들어 있는 폴더를 고르세요. 정리 대상을 확인하려면 `activity-cleanup --preserved-staged` 미리보기만 실행하세요. WOM은 대기본 전체를 읽기 전에 정리를 막는 이전 작업이 있는지 확인합니다. 문제가 없으면 보존 검사와 사본 대조를 이어서 진행합니다.
 
 ```powershell
 $wom = Read-Host '현재 프로젝트 실행기의 전체 경로'
@@ -15,18 +15,54 @@ $private = Read-Host '아카이브 밖에 새로 만들 비공개 검토 파일�
 & $wom --version
 $common = @($archive, '--preserved-staged', $folder, '--format', 'json')
 $defer = @()
-# 보류 목록을 쓰는 경우 두 미리보기에서 같은 파일을 지정하세요.
+# 보류 목록을 쓴다면 아래 줄의 주석을 풀고 파일 경로를 바꾸세요.
 # $defer = @('--deferred', 'C:\private\deferred.json')
-$check = & $wom staged-cleanup-check $archive --staged $folder @defer --dry-run --format json | ConvertFrom-Json
-$check.summary
-if (-not $check.ok) { throw '검사 차단 사유를 먼저 확인하세요.' }
 $plan = & $wom activity-cleanup @common @defer --retained-migration-folder $other --private-plan-output $private --dry-run | ConvertFrom-Json
+if ($plan.state -eq 'staged_operations_blocked') {
+    $plan | Select-Object blocking_operation_count, blocking_reasons, next_safe_actions
+    throw '사본 대조 전에 멈췄습니다. 아래의 이전 작업 확인 절차를 따르세요.'
+}
 $plan | Select-Object planned_copy_count,planned_local_bytes_freed,retained,held_count,restore_source,not_inspected
 $plan.failed_items | Select-Object -First 10
 if (-not $plan.ok -or -not $plan.plan_sha256) { throw '정리할 수 있는 대기본이 없습니다.' }
 ```
 
+### 이전 작업 때문에 미리보기가 멈춘 경우
+
+`staged_operations_blocked`이면 `blocking_operation_count`는 확인할 작업이나 기록의 수입니다. 아직 개별 대기본을 검사하지 않았으므로 `held_count`가 0이어도 **승인할 목록이 없습니다.** 2단계로 넘어가지 마세요.
+
+비공개 검토 파일의 `blocking_operations`에서 작업별 참조(`operation_ref`)와 두 조회 명령(`status_command`, `recovery_plan_command`)을 확인하세요. 각 명령의 `.`은 **원래 아카이브 루트**입니다. 아래 예시는 1단계의 실행기와 아카이브 경로를 그대로 사용해 상태와 복구 계획만 읽습니다. 참조와 출력은 외부에 공유하지 마세요.
+
+```powershell
+if ($plan.state -ne 'staged_operations_blocked' -or -not $plan.private_plan_written) {
+    throw '이번 미리보기의 비공개 검토 파일이 필요합니다.'
+}
+$review = Get-Content -LiteralPath $private -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($op in $review.blocking_operations) {
+    if ($op.operation_ref -cnotmatch '^op:sha256:[0-9a-f]{64}$') {
+        Write-Warning '작업 참조를 확인할 수 없습니다. 기록을 보존하고 점검을 요청하세요.'
+        continue
+    }
+    & $wom operation-control $archive --operation-ref $op.operation_ref --action status --dry-run --format json
+    & $wom operation-control $archive --operation-ref $op.operation_ref --action recovery-plan --dry-run --format json
+}
+```
+
+실행 중이면 기다리세요. 복구가 필요하면 원래 작업의 복구 절차를 따르세요. 일지나 잠금을 직접 지우지 마세요. 작업이 끝났어도 일부만 처리됐다면 남은 사본과 복구에 필요한 경로·기록을 보존하세요. 원인을 해결한 뒤 **새 검토 파일 이름으로** 1단계부터 다시 미리 보세요. 개별 검사를 통과해 새 목록에 포함된 대기본만 승인할 수 있습니다.
+
+### 보존 상태만 따로 확인하려는 경우
+
+정리 미리보기에는 보존 검사가 포함되므로 파일을 두 번 읽지 않으려면 이 절을 건너뛰세요. 보존 상태만 궁금하다면 첫 예시에서 `$wom`, `$archive`, `$folder`, `$defer`만 설정하고 아래 명령만 실행하세요. 이 결과로는 정리를 승인할 수 없습니다.
+
+```powershell
+$check = & $wom staged-cleanup-check $archive --staged $folder @defer --dry-run --format json | ConvertFrom-Json
+$check.summary
+if (-not $check.ok) { throw '검사 차단 사유를 먼저 확인하세요.' }
+```
+
 `staged-cleanup-check`는 삭제하지 않습니다. 그 결과가 `preserved`더라도 정리 미리보기에서 해당 **경로**를 정식 반입한 영수증과 장부, 독립된 로컬 관리본, 연결·초안·진행 중인 작업을 다시 확인합니다. 이관 폴더를 지정하면 그 안에도 독립된 동일 내용의 사본이 있어야 합니다. 이관본이 없는 경우에만 `--retained-migration-folder $other`를 빼세요. 이때 이관본 수는 미확인으로 표시됩니다.
+
+### 승인 전 검토할 내용
 
 검토 파일의 `items`에는 대기본(`target`)과 남길 사본(`kept`, 관리본 먼저)의 실제 경로와 크기가 들어 있습니다. 밖으로 보내지 마세요. 화면의 `planned_local_bytes_freed`는 정리 예정 파일 크기의 합입니다. 디스크 할당 방식에 따라 실제 여유 공간 변화와 차이가 있을 수 있습니다. 관리본이 없는 항목은 이 절차에서 건드리지 않습니다. 원격에만 보관돼 있다면 관리본 복원에 필요한 원격 읽기량과 비용을 별도로 검토하세요. 이번 정리 절차의 원격 요청은 0건입니다.
 
@@ -35,6 +71,7 @@ if (-not $plan.ok -or -not $plan.plan_sha256) { throw '정리할 수 있는 대�
 검토한 목록과 바이트, 남길 두 벌, 보류 항목이 예상과 맞을 때만 실행하세요. 미리보기 뒤 추가된 파일은 선택에 포함되지 않습니다.
 
 ```powershell
+if (-not $plan.ok -or -not $plan.plan_sha256) { throw '새 미리보기에서 승인할 목록을 확인하세요.' }
 $selection = $plan.plan_sha256
 $reviewer = Read-Host '검토자 ID'
 $binding = @('--expected-plan-sha256', $selection)

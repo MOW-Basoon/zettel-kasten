@@ -296,7 +296,7 @@ class ProjectRuntimeTests(unittest.TestCase):
             "wom-kit/project-runtime-supply-lock-v*.json text eol=lf",
             attributes.splitlines(),
         )
-        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.78.json").read_bytes()
+        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.79.json").read_bytes()
         policy = project_runtime.project_runtime_policy_document(
             (KIT_ROOT / "project-runtime-policy.json").read_bytes()
         )
@@ -304,21 +304,21 @@ class ProjectRuntimeTests(unittest.TestCase):
         assert policy is not None
         self.assertEqual(
             policy["supply_lock"],
-            "wom-kit/project-runtime-supply-lock-v0.4.78.json",
+            "wom-kit/project-runtime-supply-lock-v0.4.79.json",
         )
         self.assertEqual(
             policy["supply_lock_sha256"],
-            "sha256:298d08792cd5aa09adaeab0f6ae30f21b88a7384362fbb5aa35373547c7c915d",
+            "sha256:7b44eefb0f58746c2f31d0bdd8897bd9c0e2ddbc8f8b1b4ee44308ac12091cc7",
         )
         supply = project_runtime.project_runtime_supply_lock(
             raw,
-            expected_target="v0.4.78",
+            expected_target="v0.4.79",
         )
         self.assertIsNotNone(supply)
         assert supply is not None
         self.assertEqual(
             supply.sha256,
-            "298d08792cd5aa09adaeab0f6ae30f21b88a7384362fbb5aa35373547c7c915d",
+            "7b44eefb0f58746c2f31d0bdd8897bd9c0e2ddbc8f8b1b4ee44308ac12091cc7",
         )
         self.assertEqual(
             [(item.distribution, item.version, item.size_bytes, item.sha256) for item in supply.artifacts],

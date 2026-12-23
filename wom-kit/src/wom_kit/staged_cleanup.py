@@ -55,7 +55,7 @@ def _managed(root, oid):
     return root / "objects" / "sha256" / oid[7:9] / oid[7:]
 
 
-def _external_copies(folder, root, sizes):
+def _external_copies(folder, root, sizes, sizes_by_id, progress=None):
     copies = defaultdict(list)
     if folder is None:
         return copies
@@ -64,6 +64,10 @@ def _external_copies(folder, root, sizes):
     top = activity._safe_path(path).resolve(strict=True)
     _require(top.is_dir() and not top.is_relative_to(root) and not root.is_relative_to(top),
              "staged_cleanup_migration_folder_overlaps")
+    matched = 0
+    total = sum(sizes_by_id.values())
+    if progress:
+        progress("staged-migration-copies", "이관 사본을 대조한 뒤 항목별 보존 근거를 확인합니다", 0, total)
     for parent, dirs, files in os.walk(top):
         checkpoint()
         current = activity._safe_path(Path(parent))
@@ -75,7 +79,12 @@ def _external_copies(folder, root, sizes):
                 if candidate.lstat().st_size not in sizes:
                     continue
                 state = activity.file_state(candidate)
-                copies["sha256:" + state["sha256"]].append({"path": str(candidate), "state": state})
+                key = "sha256:" + state["sha256"]
+                copies[key].append({"path": str(candidate), "state": state})
+                if len(copies[key]) <= sizes_by_id[key]:
+                    matched += 1
+                    if progress:
+                        progress("staged-migration-copies", "내용이 일치하는 이관 사본을 찾았습니다", matched, total)
             except _LOCAL_ERRORS:
                 continue
     return copies
@@ -88,6 +97,10 @@ def _snapshot(path, oid):
 
 
 def _reason(reason):
+    if reason == "staged_migration_dependency":
+        return "이관 작업의 사본 또는 복구에 필요한 경로입니다. 원래 이관 목록과 함께 보존하세요."
+    if reason == "staged_unfinished_operation":
+        return "이 경로의 이전 작업이 끝났는지 확인하고 복구 기록과 대기본을 보존하세요."
     if "draft" in reason or "pending" in reason or "depend" in reason or "link" in reason:
         return "초안·진행 중인 작업·경로 연결을 확인하고 대기본을 보존하세요."
     if "migration" in reason:
@@ -122,42 +135,89 @@ def _select(index, root, folder, row, entry, number, copies, require_migration):
             "evidence": proof, "parent": activity._directory_state(path.parent)}
 
 
+def _operation_digest(index):
+    return digest(index.review.proofs) if index.review.proofs else None
+
+
 def preview(root, folder, other, progress=None, deferred=None):
-    report = services.staged_cleanup_check(root, folder.relative_to(root).as_posix(),
-                                          progress_callback=progress, deferred_path=deferred)
-    _require(report["ok"] and not report["blockers"], "staged_cleanup_inspection_blocked")
-    pairs = list(zip(report["files"], report["entries"], strict=True))
-    sizes = set()
-    if other:
-        for row, entry in pairs:
-            if row.get("status") == "preserved":
-                try:
-                    sizes.add(activity._safe_path(folder / row["path"]).lstat().st_size)
-                except _LOCAL_ERRORS:
-                    pass
-    copies = _external_copies(other, root, sizes)
-    selected, held = [], []
+    if progress:
+        progress("staged-operations", "start", None, None)
     with _evidence(root, folder) as index:
+        if index.review.holds:
+            # No candidate has been inspected. Never manufacture a per-file
+            # diagnosis, an approvable selection or a restoration promise.
+            return {"schema": SCHEMA, "items": [], "held": [], "migration_checked": False,
+                    "blocking_operations": index.review.holds}
+        _require(index.unchanged(), "staged_cleanup_evidence_changed")
+        if progress:
+            progress("staged-operations", "done", None, None)
+        report = services.staged_cleanup_check(root, folder.relative_to(root).as_posix(),
+                                              progress_callback=progress, deferred_path=deferred)
+        _require(report["ok"] and not report["blockers"], "staged_cleanup_inspection_blocked")
+        pairs = list(zip(report["files"], report["entries"], strict=True))
+        if progress:
+            progress("staged-evidence", "대기본 크기를 확인한 뒤 이관 사본과 대조합니다", 0, len(pairs))
+        sizes = set()
+        sizes_by_id = Counter()
+        if other:
+            for n, (row, entry) in enumerate(pairs, 1):
+                if row.get("status") == "preserved":
+                    try:
+                        size = activity._safe_path(folder / row["path"]).lstat().st_size
+                        sizes.add(size)
+                        sizes_by_id[row["object_id"]] += 1
+                    except _LOCAL_ERRORS:
+                        pass
+                if progress and (n % 25 == 0 or n == len(pairs)):
+                    progress("staged-evidence", "대기본 크기 확인 중", n, len(pairs))
+        _require(index.unchanged(), "staged_cleanup_evidence_changed")
+        copies = _external_copies(other, root, sizes, sizes_by_id, progress)
+        selected, held = [], []
         for n, (row, entry) in enumerate(pairs, 1):
             checkpoint()
             if progress and (n == 1 or n % 25 == 0 or n == len(pairs)):
-                progress("activity-cleanup-hash", "matching retained copies", n, len(pairs))
+                progress("activity-cleanup-hash", "사본과 개별 보존 근거를 확인한 뒤 검토 목록을 만듭니다", n, len(pairs))
             try:
                 selected.append(_select(index, root, folder, row, entry, n, copies, bool(other)))
             except _LOCAL_ERRORS as exc:
                 held.append(_hold(n, getattr(exc, "code", "staged_cleanup_path_unavailable")))
+        if progress:
+            progress("staged-selection", "start", None, None)
         _require(index.unchanged(), "staged_cleanup_evidence_changed")
-    material = {"schema": SCHEMA, "archive_id": services.read_archive_id(root),
-                "root": activity._directory_state(root), "folder": str(folder),
-                "folder_identity": activity._directory_state(folder), "held": held, "items": selected,
-                "migration_checked": bool(other)}
-    sha = digest(material)
-    if selected:
-        control.save(root, sha, "staged-selection", material, outside=root)
-    return material
+        material = {"schema": SCHEMA, "archive_id": services.read_archive_id(root),
+                    "root": activity._directory_state(root), "folder": str(folder),
+                    "folder_identity": activity._directory_state(folder), "held": held, "items": selected,
+                    "migration_checked": bool(other)}
+        if index.review.proofs:
+            material["operation_evidence_sha256"] = _operation_digest(index)
+        if selected:
+            control.save(root, digest(material), "staged-selection", material, outside=root)
+        if progress:
+            progress("staged-selection", "done", None, None)
+        return material
+
+
+def _blocked(holds):
+    count = len(holds)
+    return {"schema": SCHEMA, "ok": False, "dry_run": True, "deletion_performed": False,
+            "state": "staged_operations_blocked", "candidate_scan_performed": False,
+            "blocking_operation_count": count, "blocking_reasons": dict(Counter(i["reason_code"] for i in holds)),
+            "planned_copy_count": 0, "planned_local_bytes_freed": 0, "planned_remote_bytes": 0,
+            "held_count": 0, "failed_items": [], "remote_requests": 0,
+            "staged_selection_sha256": None, "plan_sha256": None,
+            "next_safe_actions": [
+                f"이전 작업 또는 확인할 수 없는 기록 {count}건이 있어 사본 대조 전에 멈췄습니다. 승인할 목록은 없습니다.",
+                "비공개 검토 목록의 blocking_operations에서 작업 참조와 확인 명령을 찾으세요. "
+                "목록이 없으면 --private-plan-output으로 보관소 밖의 새 파일을 지정해 미리 보세요.",
+                "보관소 폴더에서 status_command와 recovery_plan_command를 실행하세요. "
+                "참조를 확인할 수 없으면 기록을 보존하고 점검을 요청하세요.",
+                "진행 중이면 기다리세요. 복구가 필요하면 해당 작업의 복구 절차를 따르세요. "
+                "일지와 잠금을 직접 지우지 말고 확인 후 새로 미리 보세요."]}
 
 
 def _public(material):
+    if material.get("blocking_operations"):
+        return _blocked(material["blocking_operations"])
     items = material["items"]
     sha = digest(material) if items else None
     return {"schema": SCHEMA, "ok": bool(items), "dry_run": True, "deletion_performed": False,
@@ -174,7 +234,8 @@ def _public(material):
             "not_inspected": ["다른 대기 폴더", "PC 전체", "원격 저장소"]
                              + ([] if material["migration_checked"] else ["이관 폴더"]),
             "next_safe_actions": ["검토용 목록과 용량을 확인하세요. 승인하면 확인된 대기본만 정리합니다.",
-                                  "복구는 같은 선택값과 --restore-item 번호로 빈 원래 경로에만 가능합니다."]}
+                                  "복구는 같은 선택값과 --restore-item 번호로 빈 원래 경로에만 가능합니다."]
+                                  if items else ["승인할 대기본이 없습니다. 보류 사유를 확인한 뒤 새로 미리 보세요."]}
 
 
 def _size(item):
@@ -362,6 +423,8 @@ def _execute(root, material, reviewer, claim, progress):
     failed = list(material["held"])
     items = material["items"]
     with _evidence(root, folder, resumed) as index:
+        operation_hold = bool(index.review.holds)
+        replaced = material.get("operation_evidence_sha256") != _operation_digest(index)
         for count, item in enumerate(items, 1):
             checkpoint()
             if progress and (count == 1 or count % 25 == 0 or count == len(items)):
@@ -375,6 +438,10 @@ def _execute(root, material, reviewer, claim, progress):
                 else:
                     prior += 1
                     prior_bytes += _size(item)
+                continue
+            if operation_hold or replaced or not index.unchanged():
+                failed.append(_hold(number, "staged_unfinished_operation" if operation_hold
+                                    else "staged_cleanup_evidence_changed"))
                 continue
             authorize()
             with (TargetLeases(root, [("object", item["object_id"]), ("file", item["target"]["path"])],
@@ -400,6 +467,13 @@ def _execute(root, material, reviewer, claim, progress):
               "held_reasons": dict(Counter(i["reason_code"] for i in failed)),
               "remote_requests": 0, "managed_deleted_count": 0, "migration_deleted_count": 0,
               "not_inspected": _public(material)["not_inspected"]}
+    if operation_hold:
+        blocked = _blocked(index.review.holds)
+        result.update(blocking_operation_count=blocked["blocking_operation_count"],
+                      blocking_reasons=blocked["blocking_reasons"],
+                      next_safe_actions=["이전 작업이 확인될 때까지 남은 대기본을 보존합니다. "
+                                         "--private-plan-output으로 보관소 밖의 새 파일에 다시 미리 보세요.",
+                                         *blocked["next_safe_actions"][2:]])
     _save(root, sha, "result", result)
     return {**result, "receipt_sha256": digest(result)}
 

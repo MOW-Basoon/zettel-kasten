@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.79 대기본 정리 전에 이전 작업 확인하기
+
+전체 보류가 있으면 비공개 목록에서 상태와 복구 방법을 먼저 확인하세요. [출시 안내](wom-kit/docs/releases/v0.4.79.md)에 변경 사항을 정리했습니다.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0479-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.79/wom_kit-0.4.79-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.78 이 대화에서 허용한 작업 확인하기
 
 zet 발행이나 프로젝트 업데이트 전에 적용된 권한을 확인하세요. 일부 허용은 선택한 작업에만 적용됩니다. 글에 별도 검토가 필요하면 이미 받은 답을 활용하세요. [출시 안내](wom-kit/docs/releases/v0.4.78.md)를 참고하세요.
@@ -17,14 +30,7 @@ $womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scrip
 
 staged-cleanup-check에서 보존 상태를 확인한 다음 activity-cleanup --preserved-staged로 정리할 목록과 남겨 둘 사본을 미리 보세요. [정리와 복원 방법](wom-kit/docs/staged-cleanup.ko.md)을 참고하세요.
 
-```powershell
-$womBootstrapNonce = [guid]::NewGuid().ToString("N")
-$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0477-$womBootstrapNonce"
-py -3.12 -m venv $womBootstrapRoot
-$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
-& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.77/wom_kit-0.4.77-py3-none-any.whl"
-& "$womBootstrapRoot\Scripts\archive.exe" --version
-```
+위의 최신 버전으로 바로 업데이트할 수 있습니다.
 
 ## v0.4.76 이관 사본 일부를 정리한 뒤 남은 사본 확인하기
 

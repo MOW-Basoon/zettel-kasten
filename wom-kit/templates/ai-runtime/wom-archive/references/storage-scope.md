@@ -1,16 +1,13 @@
 # Object-storage scope and interruption
 
-- For object-storage upload, restore and offload, default to this session's
-  capture scope. A missing session or missing attribution is not permission to
-  select the archive. Use `--captured-by-session` for an explicitly delegated
+- For object-storage upload, restore and offload, default to this session's capture scope. A missing session or missing attribution is not permission to select the archive. Use `--captured-by-session` for an explicitly delegated
   session, `--object-list` for an exact delegated set (including multiple sessions),
   or `--all-sessions` only when the user delegates the whole archive. Never treat
   `--local-bytes-only` or `--max-objects` as a session selector. Check the scope
   and excluded counts before applying the matching plan.
 - For a stopped partial upload that must not continue, inspect the original
   plan with `--abandon-started-upload --dry-run`, its exact resume identifiers
-  and reviewer; then use the matching `--approve`. Keep existing effects and
-  receipts. Start a fresh scoped plan afterwards; do not claim remote success
+  and reviewer; then use the matching `--approve`. Keep existing effects and receipts. Start a fresh scoped plan afterwards; do not claim remote success
   or rollback from abandonment. Generic claim finalize is not this procedure.
 
 - Object-storage keys belong in the Windows Credential Manager, like the
@@ -21,8 +18,7 @@
   preview reports `credential_refs_state: unresolved`, stop; for an unfinished
   `activity-cleanup`, rerun `--reconcile --dry-run` with
   `--rebind-access-key-id-ref` and `--rebind-secret-access-key-ref`, then the
-  matching `--approve`. Completed items are not reprocessed; never put a key in
-  chat, a file, or a command line.
+  matching `--approve`. Completed items are not reprocessed; never put a key in chat, a file, or a command line.
 - Shared archive files (the objet manifest, policy, operational context,
   ledgers) carry several activities' changes and belong to the archive, not
   to one session. A session- or list-scoped Git backup leaves them out by
@@ -51,6 +47,11 @@
   `registered_store_refs`. If `--this-session` selects nothing, the captures
   were approved through a window: `object-storage-scope-list --approval-id
   <your own batch approval ids> --output <private file>`, then `--object-list`.
+- Start with `activity-cleanup --preserved-staged` and `--dry-run --private-plan-output` outside the archive.
+  On `staged_operations_blocked`, report `blocking_operation_count`. No scan or approval is possible.
+  Keep `blocking_operations` private. Check each `operation_ref` with `status_command` and
+  `recovery_plan_command` in the original archive root. Preserve partial copies, recovery evidence, locks
+  and journals. Wait or follow the recovery procedure. Preview again with a fresh private file.
 - If an `activity-cleanup` ends partial, change nothing by hand and do not
   start it again: read `pending_item_diagnosis` in the `--reconcile --dry-run`
   result (each unfinished item's step and route) and approve that exact plan
