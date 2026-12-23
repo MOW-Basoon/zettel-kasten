@@ -6,6 +6,7 @@ another file with the same bytes. No network, upload or archive writes.
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import os
 import re
@@ -64,6 +65,21 @@ def _walk(directory: Path):
                 else:
                     _file(path)
                     yield path
+
+
+def _note_entries(folder, snapshot):
+    for path in _walk(folder):
+        if path.suffix.casefold() != ".md":
+            continue
+        identity = _file(path)
+        if identity[2] > offload._MAX_DRAFT_BYTES:
+            raise ValueError("Unreadable note")
+        with path.open("rb") as stream:
+            raw = stream.read(identity[2] + 1)
+        if len(raw) != identity[2] or _file(path) != identity:
+            raise ValueError("Changed note")
+        snapshot[path] = identity, hashlib.sha256(raw).digest()
+        yield raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _snapshot(root: Path, ignored: Path | None):
@@ -144,6 +160,7 @@ class EvidenceIndex:
         self._receipts = defaultdict(list)
         self._sources = {}
         self._mounted = []
+        self._note_directories = {}
         self._blocked = "staged_evidence_unavailable"
         try:
             relative = folder.relative_to(root)
@@ -197,6 +214,17 @@ class EvidenceIndex:
                 for action, path in self._watch.changes():
                     if path == self._ignore:
                         continue
+                    # Windows may deliver a directory-only last-write event
+                    # for a draft closed before the watch was armed. Check
+                    # the actual notes again. File events remain sticky.
+                    if action == 3 and path in self._note_directories:
+                        directory, expected = self._note_directories[path]
+                        if directory == activity._directory_state(path):
+                            current = {}
+                            for _ in _note_entries(path, current):
+                                pass
+                            if current == expected and directory == activity._directory_state(path):
+                                continue
                     relative = path.relative_to(self.root)
                     if (any(relative.is_relative_to(p) or (action != 3 and p.is_relative_to(relative))
                             for p in _GUARDED)
@@ -291,12 +319,14 @@ class EvidenceIndex:
     def _notes(self):
         for directory in ("zettels", "inbox"):
             draft = directory == "inbox"
-            for path in _walk(self.root / directory):
-                if path.suffix.casefold() != ".md":
-                    continue
-                if path.stat().st_size > offload._MAX_DRAFT_BYTES:
-                    raise ValueError("Unreadable note")
-                boundary = services.parse_approval_zettel_content_boundary(path.read_text(encoding="utf-8"))
+            folder = self.root / directory
+            snapshot = {}
+            try:
+                identity = activity._directory_state(folder)
+            except FileNotFoundError:
+                continue
+            for content in _note_entries(folder, snapshot):
+                boundary = services.parse_approval_zettel_content_boundary(content)
                 if boundary["state"] != "readable":
                     raise ValueError("Unreadable note")
                 reason = "staged_draft_path_dependency" if draft else "local_path_dependency"
@@ -318,6 +348,7 @@ class EvidenceIndex:
                     if not services._source_fidelity_private_receipt_shape_valid(doc):
                         raise ValueError("Invalid draft source")
                     self._dependencies.note(str(doc), reason)
+            self._note_directories[folder] = identity, snapshot
         profile = self.root / services.SOURCE_ROOTS_LOCAL_PROFILE
         try:
             profile.lstat()

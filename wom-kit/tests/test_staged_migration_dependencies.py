@@ -14,7 +14,7 @@ from wom_kit import activity_cleanup as activity
 from wom_kit import migration_adoption_batch as adoption
 from wom_kit import migration_location_preparation as locations
 from wom_kit import migration_offload as migration
-from wom_kit.staged_migration_evidence import protected_paths
+from wom_kit.staged_migration_evidence import journal_paths, protected_paths
 
 
 class StagedMigrationDependencies(unittest.TestCase):
@@ -140,6 +140,43 @@ class StagedMigrationDependencies(unittest.TestCase):
         ref = activity.digest(payload)
         self.save(self.root, ref, "location-report", payload)
         payload["location_report_sha256"] = ref
+
+    def test_tracked_approval_with_only_held_copies_returns_the_preview_selection(self):
+        # The approved command can return a dry-run result with no writer
+        # and no parent selection. Use the producer's exact return value.
+        remote = {"service": "s3", "endpoint_host": "test.invalid", "bucket": "demo", "region": "auto"}
+        self.scope.pop("batch_key_map")
+        self.scope.pop("batch_key_map_sha256")
+        self.scope.update(store="demo", provider="cloudflare-r2", remote=remote,
+                          credential_refs=["fixture-access", "fixture-secret"])
+        self.inventory.pop("batch_git_evidence")
+        self.inventory["matches"] = []
+        digest, record = self.selection("selection")
+        args = SimpleNamespace(apply_migration=digest, store_ref="demo", provider_kind="cloudflare-r2",
+                               endpoint_host="test.invalid", bucket="demo", region="auto",
+                               access_key_id_ref="fixture-access", secret_access_key_ref="fixture-secret",
+                               approve=True, dry_run=False)
+        with (patch.object(migration.services, "require_existing_archive_root", return_value=self.root),
+              patch.object(migration, "_require_private_path"),
+              patch.object(migration.single_control, "read", return_value=None),
+              patch.object(migration.cleanup, "_load_signed", return_value=record)):
+            result = migration.cleanup_selection(self.root, args, None)
+        self.assertEqual(result["state"], "verified_selection")
+        self.assertEqual(result["held_count"], 1)
+        self.assertNotIn("parent_selection_sha256", result)
+        self.assertEqual(journal_paths(self.root, result, self.load), {self.old_hold})
+        self.documents.clear()
+        with self.assertRaises(ValueError):
+            journal_paths(self.root, result, self.load)
+
+    def test_completed_batch_with_remaining_items_protects_original_scope(self):
+        partial = self.partial()
+        report = {"schema": locations.CLEANUP_SCHEMA, "state": "complete", "ok": True,
+                  "selection_sha256": partial["ready_selection_sha256"],
+                  "parent_selection_sha256": partial["parent_selection_sha256"],
+                  "cleanup_summary": {"remaining_copy_count": 3}}
+        self.assertEqual(journal_paths(self.root, report, self.load), self.expected)
+        self.assertEqual(journal_paths(self.root, {"state": "no_offload_targets"}, self.load), set())
 
     def test_held_copy_and_key_map_are_protected_but_an_unrelated_twin_is_not(self):
         paths = protected_paths(self.root, self.reviewed(), self.load)

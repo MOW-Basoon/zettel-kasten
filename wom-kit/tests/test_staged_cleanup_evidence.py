@@ -120,6 +120,29 @@ class StagedCleanupEvidenceTests(unittest.TestCase):
         self.note("zettels", "[group](../staging/incoming/)")
         self.assertEqual(self.check(self.second)[0], "local_path_dependency")
 
+    def test_directory_notification_rechecks_notes_without_dropping_file_events(self):
+        note = self.note("inbox", f"[local](../staging/incoming/{self.first.name})")
+        def observe(index, action, path):
+            watcher = unittest.mock.Mock()
+            watcher.changes.return_value = [(action, path)]
+            with patch.object(index, "_watch", watcher):
+                return index.unchanged()
+
+        with evidence.build(self.root, self.folder) as index:
+            self.assertTrue(observe(index, 3, note.parent))
+            self.assertEqual(self.query(index)[0], "staged_draft_path_dependency")
+            self.assertIsNone(self.query(index, self.second)[0])
+            self.assertFalse(observe(index, 3, note))
+            self.assertFalse(observe(index, 3, note.parent))
+        with evidence.build(self.root, self.folder) as index:
+            self.assertFalse(observe(index, 4, note.parent))
+        with evidence.build(self.root, self.folder) as index:
+            self.note("inbox", f"[local](../staging/incoming/{self.second.name})")
+            self.assertFalse(observe(index, 3, note.parent))
+        with evidence.build(self.root, self.folder) as index:
+            (note.parent / "new.md").write_text("new", encoding="utf8")
+            self.assertFalse(observe(index, 3, note.parent))
+
     def test_wiki_alias_on_directory_protects_the_whole_subtree(self):
         for link in ("[[staging/incoming|자료]]", "[[../staging/incoming/|자료]]"):
             with self.subTest(link=link):

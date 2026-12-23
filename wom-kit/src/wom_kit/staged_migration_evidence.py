@@ -109,7 +109,10 @@ def journal_paths(root: Path, payload: dict, load) -> set[Path]:
     """Protect unfinished selections even when the journal has its last line."""
     state, schema = payload.get("state"), payload.get("schema")
     protected = set()
-    if state == "remote_review_complete" and payload.get("selection_sha256") is not None:
+    # An approved cleanup with no eligible targets returns the original
+    # preview. Its held copies belong to that selection, not a batch parent.
+    if ((schema == preparation.CLEANUP_SCHEMA and state == "verified_selection")
+            or (state == "remote_review_complete" and payload.get("selection_sha256") is not None)):
         _selection(root, load, payload["selection_sha256"], "selection", protected)
     elif state in ("migration_locations_partially_ready", "migration_locations_held",
                    "migration_locations_ready") or (
