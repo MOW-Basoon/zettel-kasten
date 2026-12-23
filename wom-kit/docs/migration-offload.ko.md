@@ -114,7 +114,7 @@ if ($verified.migration_folder.verified_count -ne 1 -or -not $verified.selection
 
 #### v0.4.75에서 일부를 정리한 뒤 남은 사본만 확인하기
 
-이전 실행이 끝났는지 먼저 확인한다. 실행 중 끊겼다면 아래의 `operation-control` 두 명령으로 상태와 복구 계획을 확인한다. 같은 Windows 사용자로 프로젝트를 v0.4.76으로 업데이트하고 새 프로젝트 실행기를 연다. 업데이트 도중 `project_runtime_repository_identity_rate_limited`가 나오면 GitHub의 공개 저장소 확인 요청 한도가 풀릴 때까지 기다린다. 실행 중인 갱신이나 잠금이 있다면 해당 작업의 복구 안내를 먼저 따른다. 이후 같은 버전으로 갱신을 다시 미리 보고 새로 승인한다.
+이전 실행이 끝났는지 먼저 확인한다. 실행 중 끊겼다면 아래의 `operation-control` 두 명령으로 상태와 복구 계획을 확인한다. 같은 Windows 사용자로 프로젝트를 v0.4.80 이상으로 업데이트하고 새 프로젝트 실행기를 연다. 업데이트 도중 `project_runtime_repository_identity_rate_limited`가 나오면 GitHub의 공개 저장소 확인 요청 한도가 풀릴 때까지 기다린다. 실행 중인 갱신이나 잠금이 있다면 해당 작업의 복구 안내를 먼저 따른다. 이후 같은 버전으로 갱신을 다시 미리 보고 새로 승인한다.
 
 1~2단계에서 사용한 `$wom`, `$archive`, `$current`, `$connection`을 그대로 사용한다. 예전 전체 원격 검증의 `selection_sha256`과 직전 위치 등록의 `ready_selection_sha256`을 구분한다. 두 번째 값은 이전 준비 목록과의 비교용이다. 이 값이 없으면 `$compare = @()`로 두고 원래 선택으로 진행할 수 있다.
 
@@ -134,6 +134,22 @@ $view.previous_cleanup
 `completed_copy_count`는 정리 기록이 있고 현재 경로가 비어 있는 사본 수다. `recheck_copy_count`는 다시 확인할 사본 수, `locally_held_copy_count`는 교체됐거나 상태가 불분명해 다시 확인할 대상에서 제외한 수다. 파일 경로가 여러 개여도 같은 원격 원본은 `recheck_object_count`에서 한 번 센다. 미리보기는 R2를 읽지 않는다. `full_read_object_count`가 비어 있으면 아직 전체 읽기 필요 여부를 모른다. 실제 전체 읽기 횟수와 바이트는 실행 결과의 `remote_io`에서 확인한다.
 
 이전 준비 목록도 지정했다면 `outside_previous_ready_count`와 `previous_ready_remaining_count`를 합쳐 아직 정리되지 않은 수와 대조한다. v0.4.75의 선택 기록만으로는 마지막 개별 실패 원인을 알아낼 수 없다. 이전 준비 목록에 있었다는 사실만으로 해당 사본의 삭제가 시도됐다고 단정할 수도 없다.
+
+`previous_failure_report_sha256`이 있으면 원래 선택, 직전 준비 목록, 남은 사본의 참조가 모두 일치하는 비공개 정리 결과가 한 건 있는 것이다. 같은 보관소에서 다음과 같이 확인한다. 보고서가 없거나 어느 결과인지 판단하기 어려우면 과거 실패 원인을 추정하지 않는다.
+
+```powershell
+if ($view.resume_summary.previous_failure_report_sha256) {
+    $report = @('--migration-location-report', $view.resume_summary.previous_failure_report_sha256)
+    $history = & $wom object-storage-offload $archive @resume @connection @report --dry-run --format json | ConvertFrom-Json
+    $history.failed_items | Select-Object -First 10 item_ref,reason_code,git_check_phase,git_change_kind,next_safe_action
+}
+```
+
+Git 때문에 멈춘 항목은 `git_check_phase`에서 처음 기준 비교(`baseline_comparison`), 감시 시작(`watch_start`), 변경 감지(`change_detection`), 삭제 직전(`before_deletion`)을 구별한다. `git_change_kind`에서 Git 인덱스나 설정, 프로젝트 파일 등 변경 종류를 확인한다. 아래 개별 참조 조회에서만 실제 변경 경로가 표시될 수 있다. 결과를 공유하지 않는다. 다른 쓰기 작업이 끝날 때까지 보류된 사본을 보존한다.
+
+`--progress`에는 진행 건수와 확인한 바이트가 함께 표시된다. 파일 크기가 크게 달라 건수와 바이트 기준의 예상 시간이 크게 벌어지면 `variable_item_sizes`가 표시된다. 위치 준비 후 새로 보류된 수는 `preparation_held_count`, 처음부터 보류된 수는 `original_held_count`로 정리 미리보기에서 확인한다.
+
+이관을 마친 뒤에도 별도의 대기본 검사가 보류되면 [이전 이관 대조 절차](staged-cleanup.ko.md)를 따른다. 이전 이관 승인을 반복하지 않는다.
 
 이전 준비 목록에서 남은 경로 한 곳을 찾으려면 `$view.resume_summary.previous_ready_remaining_refs`에서 참조 하나를 고른다. 다음 명령의 결과에는 그 사본의 로컬 경로가 표시된다. 완료 기록이 없고 삭제를 시작한 기록만 있는 빈 경로는 `migration_absent_after_unconfirmed_intent`로 보류된다. 이 경우 이전 작업의 복구 계획과 실제 경로를 먼저 확인한다.
 
@@ -166,7 +182,7 @@ $op = Read-Host '멈춘 작업의 operation_ref'
 & $wom operation-control $archive --operation-ref $op --action recovery-plan --dry-run --format json
 ```
 
-기존 작업이 종료됐으면 같은 프로젝트를 공식 업데이트로 v0.4.76으로 올리고 같은 Windows 사용자로 프로젝트 실행기를 새로 연다. v0.4.75부터 **기존 선택값**으로 시작할 수 있다. 이때 원래 전체 장부의 `--verify-migration`을 다시 실행할 필요가 없다.
+기존 작업이 종료됐으면 같은 프로젝트를 공식 업데이트로 v0.4.80 이상으로 올리고 같은 Windows 사용자로 프로젝트 실행기를 새로 연다. v0.4.75부터 **기존 선택값**으로 시작할 수 있다. 이때 원래 전체 장부의 `--verify-migration`을 다시 실행할 필요가 없다.
 
 ```powershell
 # 1~2단계와 같은 $wom, $archive, $current, $connection을 사용한다.

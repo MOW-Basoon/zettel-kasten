@@ -50,6 +50,27 @@ foreach ($op in $review.blocking_operations) {
 
 실행 중이면 기다리세요. 복구가 필요하면 원래 작업의 복구 절차를 따르세요. 일지나 잠금을 직접 지우지 마세요. 작업이 끝났어도 일부만 처리됐다면 남은 사본과 복구에 필요한 경로·기록을 보존하세요. 원인을 해결한 뒤 **새 검토 파일 이름으로** 1단계부터 다시 미리 보세요. 개별 검사를 통과해 새 목록에 포함된 대기본만 승인할 수 있습니다.
 
+### 과거 이관이 일부만 끝났거나 위치 등록이 중단된 경우
+
+두 조회가 모두 종료 상태여도 실제 파일 처리 결과는 따로 확인해야 합니다. `blocking_reasons`에 `staged_migration_reconciliation_required`가 있으면 처음 원격 검증을 마친 결과(`remote_review_complete`)의 `selection_sha256`을 찾으세요. 이후 위치 준비 결과의 `parent_selection_sha256`과 같은 값입니다. `ready_selection_sha256`은 준비된 일부 목록의 값이라 여기에는 쓸 수 없습니다.
+
+다음 명령은 1단계에서 지정한 폴더를 사용합니다. 예전 비공개 파일을 보존하고 새 경로를 지정하세요. 이관 승인을 반복하거나 R2에 요청하지 않습니다.
+
+```powershell
+$parent = Read-Host '처음 검증한 원래 이관 선택값 (sha256 포함)'
+if ($parent -cnotmatch '^sha256:[0-9a-f]{64}$') { throw '원래 이관 선택값을 확인하세요.' }
+$private = Read-Host '아카이브 밖에 새로 만들 비공개 대조 파일의 전체 경로'
+$plan = & $wom activity-cleanup @common @defer --retained-migration-folder $other --reconcile-migration $parent --private-plan-output $private --dry-run | ConvertFrom-Json
+$plan.migration_reconciliation
+$plan | Select-Object blocking_reasons,next_safe_actions,planned_copy_count,planned_local_bytes_freed,held_count
+if (-not $plan.ok -or -not $plan.plan_sha256) { throw '승인할 목록이 없습니다. 보류 사유와 대조 근거를 확인하세요.' }
+```
+
+- `completed_copy_count`는 경로별 완료 영수증과 현재 장부, 원래 경로의 부재를 확인한 수입니다. `linked_partial_count`는 같은 원래 선택의 후속 완료와 연결한 과거 부분 정리 작업 수입니다.
+- `bounded_adoption_count`는 당시 등록 승인과 대상 목록으로 영향 범위를 확인한 작업 수입니다. 해당 객체는 계속 보호합니다. 등록 작업이 아무것도 바꾸지 않았다고 가정하지 않습니다.
+- 승인과 대상 목록을 연결할 수 없거나 경로가 바뀌었으면 검사를 멈춥니다. `blocking_operations`의 `next_safe_action`에 따라 원본 기록을 확인하세요. 대조 결과가 일부 있더라도 새 목록이 없으면 승인할 수 없습니다.
+- `remaining_copy_count`에 남은 사본과 보호 대상이 겹치면 해당 대기본도 보류합니다. 새 목록의 각 경로와 남길 두 사본을 검토하세요. 2단계 승인 시 WOM이 대조 근거를 다시 확인합니다.
+
 ### 보존 상태만 따로 확인하려는 경우
 
 정리 미리보기에는 보존 검사가 포함되므로 파일을 두 번 읽지 않으려면 이 절을 건너뛰세요. 보존 상태만 궁금하다면 첫 예시에서 `$wom`, `$archive`, `$folder`, `$defer`만 설정하고 아래 명령만 실행하세요. 이 결과로는 정리를 승인할 수 없습니다.

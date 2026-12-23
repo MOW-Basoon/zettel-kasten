@@ -147,8 +147,12 @@ def _collect(root, selection, scope, inventory, pending, already_registered, fac
     ready, held, failures, pages = set(), {}, [], []
     verified_existing = set()
     matched_page, existing_page, held_page = [], [], []
+    from .migration_progress import ByteProgress
+    checked_bytes = 0
+    total_bytes = sum(size for _, size in selected.values())
     if progress:
-        progress("migration_location_registration", "Checking selected remote locations", 0, total)
+        progress("migration_location_registration", ByteProgress("start checking selected remote locations",
+                                                                  0, total_bytes), 0, total)
     for index, (oid, (key, size)) in enumerate(sorted(selected.items()), 1):
         problem = _probe(root, scope, verifier, oid, key, size)
         if problem:
@@ -165,6 +169,7 @@ def _collect(root, selection, scope, inventory, pending, already_registered, fac
             else:
                 existing_page.append(observation)
                 verified_existing.add(oid)
+        checked_bytes += size
         elapsed = time.monotonic() - started
         boundary = index % _PAGE_SIZE == 0 or index == total
         if boundary:
@@ -178,12 +183,12 @@ def _collect(root, selection, scope, inventory, pending, already_registered, fac
             rate = index / max(elapsed, 0.001)
             io = verifier.metrics()
             message = (f"Checked {index}/{total} locations, {total-index} remaining, {rate:.2f} objects/s, "
-                       f"estimated {(total-index) / rate:.0f}s remaining, {len(held)} held, "
+                       f"{len(held)} held, "
                        f"whole GET {io['full_get_count']} ({io['full_get_bytes']} B), "
                        f"proof reuse {io['proof_reuse_count']} ({io['proof_reuse_bytes']} B)")
             if boundary:
                 message += ", private checkpoint " + pages[-1]
-            progress("migration_location_registration", message, index, total)
+            progress("migration_location_registration", ByteProgress(message, checked_bytes, total_bytes), index, total)
             last = time.monotonic()
     summary = {"schema": _REVIEW, "archive_id": scope["archive_id"], "provider": scope["provider"],
                "store": scope["store"], "remote": scope["remote"], "key_map_sha256": scope["batch_key_map_sha256"],
@@ -225,6 +230,8 @@ def prepare_locations(root, *, selection_sha256, preparation_sha256, scope, inve
     result["formal_result"] = None
     if not ready:
         return result
+    if progress:
+        progress("migration-location-plan", "start preparing registration of verified locations", 0, len(ready))
     plan = adoption.plan_object_storage_formal_adoption(
         root, key_map_path=activity._safe_path(scope["batch_key_map"]), provider_kind=scope["provider"],
         store_ref=scope["store"], selected_object_ids=frozenset(ready),
@@ -251,7 +258,7 @@ def prepare_locations(root, *, selection_sha256, preparation_sha256, scope, inve
     if not result["formal_result"].get("ok"):
         raise adoption._fail("object_storage_adoption_plan_changed")
     from .migration_offload import _pending_locations
-    if _pending_locations(root, {oid: pending[oid] for oid in ready}, scope):
+    if _pending_locations(root, {oid: pending[oid] for oid in ready}, scope, progress=progress):
         raise adoption._fail("object_storage_adoption_plan_changed")
     result["registered_ids"] = frozenset(ready)
     return result

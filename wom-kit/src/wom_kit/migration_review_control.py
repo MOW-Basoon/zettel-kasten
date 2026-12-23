@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -73,10 +74,71 @@ def _location(root, digest, name):
     return base, folder / (name + ".bin")
 
 
+def location_report_refs(root, selection, progress=None):
+    """Find private report locators, including pre-index releases. Never trust the locator as evidence."""
+    import stat
+    from .operation_cancellation import checkpoint
+    from .operation_control import MAX_RESULT_SCAN_BYTES, MAX_RESULT_SCAN_ENTRIES
+
+    base, existing = _location(root, selection, "batch-selection")
+    directory = existing.parent.parent
+    if progress:
+        progress("migration-report-search", "start looking for a matching private cleanup result", 0, None)
+    with services._activity_group_bound_directory_chain(base, directory), os.scandir(directory) as entries:
+        found = scanned_bytes = 0
+        for index, entry in enumerate(entries, 1):
+            if index > 100_000:
+                raise ValueError(_ERROR)
+            if index % 250 == 0:
+                checkpoint()
+                if progress:
+                    progress("migration-report-search", f"checked {index} private record folders", index, None)
+            if not re.fullmatch(r"[0-9a-f]{64}", entry.name):
+                continue
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+                continue
+            try:
+                report = (Path(entry.path) / "location-report.bin").lstat()
+            except FileNotFoundError:
+                continue
+            # Registration observation pages share this namespace. Several
+            # large batches can legitimately leave hundreds of those pages.
+            found += 1
+            scanned_bytes += report.st_size
+            if found > MAX_RESULT_SCAN_ENTRIES or scanned_bytes > MAX_RESULT_SCAN_BYTES:
+                raise ValueError(_ERROR)
+            yield "sha256:" + entry.name
+
+
+@contextmanager
+def batch_receipt_reader(root, parent):
+    """Hold the common private directory chain once during a synchronous reconciliation.
+
+    Each receipt still binds its own directory, reads the current encrypted
+    bytes, and verifies their MAC. No receipt or filesystem state is cached.
+    """
+    base, selection = _location(root, parent, "batch-selection")
+    directory = selection.parent.parent
+
+    def read_one(digest, name):
+        if name not in {"batch-done", "batch-intent"} or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError(_ERROR)
+        path = directory / digest[7:] / (name + ".bin")
+        return _read_control(root, digest, name, directory, path, optional=True, key_provider=None)
+
+    with services._activity_group_bound_directory_chain(base, directory):
+        yield read_one
+
+
 def read(root, digest, name, *, optional=False, key_provider=None):
     if optional and os.name != "nt":
         return None
     base, path = _location(root, digest, name)
+    return _read_control(root, digest, name, base, path, optional=optional, key_provider=key_provider)
+
+
+def _read_control(root, digest, name, base, path, *, optional, key_provider):
     try:
         path.lstat()
     except FileNotFoundError:

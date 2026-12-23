@@ -27,7 +27,7 @@ from . import staged_operation_evidence
 _MANIFEST = "objects/manifests/files.jsonl"
 _SOURCES = "receipts/sources"
 _GUARDED = tuple(map(Path, (
-    "archive.yml", _MANIFEST, services.OBJET_CAPTURE_RECEIPTS_DIR, _SOURCES,
+    "archive.yml", "profiles/local/remote-disposal", _MANIFEST, services.OBJET_CAPTURE_RECEIPTS_DIR, _SOURCES,
     "zettels", "inbox", services.SOURCE_FIDELITY_DRAFT_RECEIPTS_DIR,
     services.SOURCE_ROOTS_LOCAL_PROFILE, activity.ROOT, activity.LEGACY_ROOT,
     operations.ARCHIVE_JOURNAL_RELATIVE, operations.PROJECT_JOURNAL_RELATIVE,
@@ -148,7 +148,7 @@ class _Dependencies:
 class EvidenceIndex:
     """One scan per command. A change or loss of monitoring is sticky."""
 
-    def __init__(self, root: Path, folder: Path, *, resumed_operations=()):
+    def __init__(self, root: Path, folder: Path, *, resumed_operations=(), reconciliation=None):
         self.root = root
         self.folder = folder
         self._watch = None
@@ -182,11 +182,26 @@ class EvidenceIndex:
                 self._baseline = _snapshot(root, self._ignore)
             self._blocked = "staged_operation_evidence_unavailable"
             self._review_operations()
+            if reconciliation and reconciliation[2]:
+                sha, expected, progress = reconciliation
+
+                def report(*args):
+                    # Drain notifications during long receipt scans. Even one lost
+                    # notification invalidates the rest of this preview or write.
+                    if not self.unchanged():
+                        raise ValueError("staged_migration_path_unverified")
+                    progress(*args)
+
+                reconciliation = sha, expected, report
+            self.review.finish(reconciliation)
             if self.review.holds:
                 if all(item["reason_code"] != "unreadable_journal" for item in self.review.holds):
                     self._blocked = "staged_unfinished_operation"
                 return
             self._load(relative)
+        except operation_cancellation.OperationCancelled:
+            self.close()
+            raise
         except _IO_ERRORS:
             pass
         except BaseException:
@@ -200,6 +215,8 @@ class EvidenceIndex:
         self.close()
 
     def close(self):
+        if not self._closed:
+            self.review.close()
         if not self._closed and self._watch is not None:
             self._watch.close()
         self._closed = True
@@ -441,6 +458,8 @@ class EvidenceIndex:
             if not path.is_absolute():
                 path = self.root / path
             relative = path.relative_to(self.root)
+            if object_id in self.review.protected_objects:
+                return "staged_migration_dependency", None
             row = self._rows.get(object_id)
             if not row or type(size) is not int or row["size_bytes"] != size:
                 return "staged_manifest_missing_or_ambiguous", None
@@ -477,5 +496,5 @@ class EvidenceIndex:
             return "staged_evidence_unavailable", None
 
 
-def build(root: Path, folder: Path, *, resumed_operations=()) -> EvidenceIndex:
-    return EvidenceIndex(root, folder, resumed_operations=resumed_operations)
+def build(root: Path, folder: Path, *, resumed_operations=(), reconciliation=None) -> EvidenceIndex:
+    return EvidenceIndex(root, folder, resumed_operations=resumed_operations, reconciliation=reconciliation)

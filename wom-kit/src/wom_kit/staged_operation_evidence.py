@@ -26,7 +26,7 @@ def _identity(path):
     return (*services._staged_cleanup_stat_identity(info), info.st_ctime_ns)
 
 
-def _consistent(result, record, relative):
+def _envelope(result, record, relative):
     execution, artifact = result["cli_execution"], result["cli_output_artifact"]
     _require(execution.get("error") is None and result.get("error") is None
              and artifact.get("path", relative) == relative
@@ -40,6 +40,9 @@ def _consistent(result, record, relative):
                 "outcome_requires_reconciliation", "needs_reconciliation",
                 "post_update_attention_required", "cancel_requested"):
         _require(result.get(key, False) is False)
+
+
+def _consistent(result, record):
     _require(result.get("effects_state") != "unknown" and result.get("local_effects_state") != "unknown"
              and not result.get("exact_human_approval_reconciliation", {}).get("required"))
     if record["terminal"]:
@@ -80,6 +83,11 @@ class Review:
         self.proofs = {}
         self.watched = {}
         self._documents = {}
+        self.protected_objects = set()
+        self.comparison = None
+        self._history = []
+        self.known_selections = set()
+        self._watches = []
 
     def hold(self, ref, reason):
         item = {"reason_code": reason}
@@ -139,15 +147,49 @@ class Review:
                  and "sha256:" + hashlib.sha256(raw).hexdigest() == match["sha256"])
         payload = services._staged_cleanup_strict_json_object(raw)
         _require(payload and payload == match["_private_payload"])
-        _consistent(payload, record, path.relative_to(self.root).as_posix())
-        if record["terminal"]:
-            # Completed writers can still own a partial selection. Only use
-            # their pinned output to add protections, never to release a hold.
-            self.protected.update(dependencies.journal_paths(self.root, payload, self._read))
-        else:
-            self.protected.update(dependencies.protected_paths(self.root, payload, self._read))
+        _envelope(payload, record, path.relative_to(self.root).as_posix())
+        from . import staged_migration_reconciliation as comparisons
+        kind = comparisons.classify(record, status["result"], payload)
+        for key in ("selection_sha256", "parent_selection_sha256", "ready_selection_sha256"):
+            sha = payload.get(key)
+            if isinstance(sha, str) and services.SHA256_REF_RE.fullmatch(sha):
+                self.known_selections.add(sha)
+        if kind in (None, "cleanup"):
+            _consistent(payload, record)
+            self.protected.update(self._paths(record, payload))
+        if kind is not None:
+            self._history.append((kind, record, payload))
         self.watched[path] = before
         self.proofs[ref] = activity.digest([record["record_sha256"], match["sha256"], before])
 
+    def _paths(self, record, payload):
+        if record["terminal"]:
+            # Completed writers can still own a partial selection. Only use
+            # their pinned output to add protections, never to release a hold.
+            return dependencies.journal_paths(self.root, payload, self._read)
+        return dependencies.protected_paths(self.root, payload, self._read)
+
+    def finish(self, request):
+        from . import staged_migration_reconciliation as comparisons
+        comparisons.finish(self, self._history, request)
+
+    def monitor(self, directory, paths):
+        from . import migration_batch_change_guard as changes
+        directory = activity._safe_path(directory)
+        _require(directory.resolve(strict=True) == directory)
+        targets = set(paths)
+        parents = {p for target in targets for p in target.parents if p != directory and p.is_relative_to(directory)}
+        self._watches.append((changes._Watch(changes._api(), directory), activity._directory_state(directory),
+                              targets, parents))
+
+    def close(self):
+        while self._watches:
+            self._watches.pop()[0].close()
+
     def unchanged(self):
+        for watch, original, targets, parents in self._watches:
+            if activity._directory_state(watch.directory) != original:
+                return False
+            if any(p in targets or (action != 3 and p in parents) for action, p in watch.changes()):
+                return False
         return all(_identity(path) == expected for path, expected in self.watched.items())

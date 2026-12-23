@@ -1,4 +1,5 @@
 """File-specific alias decisions and in-flight batch safety in an actual current project."""
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -53,5 +54,19 @@ class BatchPhysicalScopeTests(fixtures.CurrentGitProjectFixture):
         self.assertTrue(marker_entry.exists())
         self.assertEqual(observed["deleted_count"], 0, observed)
         self.assertEqual(observed["held_reasons"], {"migration_git_review_evidence_changed": 2})
+        from wom_kit import migration_location_preparation as preparation, migration_review_control as control
+        parent = checked["selection_sha256"]
+        failures = observed["failed_items"]
+        self.assertEqual({row["git_check_phase"] for row in failures}, {"before_deletion"})
+        self.assertEqual({row["git_change_kind"] for row in failures}, {"git_metadata"})
+        self.assertTrue(all("--migration-item-ref" in row["next_safe_action"] for row in failures))
+        self.assertNotIn(marker_entry.name, json.dumps(observed))
+        report = observed["location_report_sha256"]
+        targets = control.read(self.fixture.root, parent, "batch-selection")["inventory"]["matches"]
+        general = preparation.read_report(self.fixture.root, parent, report, targets)
+        self.assertNotIn(marker_entry.name, json.dumps(general))
+        detail = preparation.read_report(self.fixture.root, parent, report, targets, failures[0]["item_ref"])
+        self.assertEqual(detail["selected_git_event_path"], str(marker_entry))
+        self.assertEqual(detail["deleted_count"], 0)
         self.assertEqual(self.copy.read_bytes(), b"declared original")
         self.assertEqual((self.fixture.source/"owned.txt").read_bytes(), b"owned original")

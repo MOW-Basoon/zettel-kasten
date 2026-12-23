@@ -139,6 +139,10 @@ class MigrationLocationPreparationTests(fixtures.CurrentGitProjectFixture):
             code, prepared = self.prepare(parent, connection)
         self.assertEqual(code, 0, prepared)
         child = prepared["ready_selection_sha256"]
+        code, preview = self.call(child, connection, "--dry-run")
+        self.assertEqual(code, 0, preview)
+        self.assertEqual(preview["preparation_held_count"], 1)
+        self.assertEqual(preview["original_held_count"] + 1, preview["held_count"])
         calls = []
 
         def cleanup_failure(*, key, presence_only):
@@ -148,9 +152,12 @@ class MigrationLocationPreparationTests(fixtures.CurrentGitProjectFixture):
             return {"presence_state": "unavailable", "present": None, "reason": "get_http_error",
                     "http_status": 503, "private": "hidden-provider-details"}
 
+        progress_log = self.project / "private-review" / "progress.jsonl"
         with patch.object(store, "head_object", cleanup_failure):
             code, result = self.call(child, connection, "--approve", "--reviewed-by", "person:test",
-                                     "--expected-manifest-sha256", child)
+                                     "--progress-log", str(progress_log), "--expected-manifest-sha256", child)
+        stages = {json.loads(line)["stage"] for line in progress_log.read_text(encoding="utf-8").splitlines()}
+        self.assertTrue({"migration-git-review", "migration-copy-streams", "migration-cleanup-batch"} <= stages)
         self.assertEqual(code, 1, result)
         self.assertEqual(result["cleanup_summary"], {"original_copy_count": 3, "completed_copy_count": 1,
                          "remaining_copy_count": 2, "preparation_held_count": 1, "cleanup_held_count": 1})
@@ -188,11 +195,20 @@ class MigrationLocationPreparationTests(fixtures.CurrentGitProjectFixture):
                          (1, 2, 1, 1))
         self.assertEqual(summary["previous_ready_remaining_refs"], [failure["item_ref"]])
         self.assertIsNone(summary["full_read_object_count"])
-        self.assertEqual(summary["previous_failure_detail"], "원인 확인 불가")
+        self.assertEqual(summary["previous_failure_report_sha256"], result["location_report_sha256"])
+        self.assertEqual(summary["previous_failure_reasons"], {failure["reason_code"]: 1})
+        self.assertIn("--migration-location-report", summary["previous_failure_review_args"])
+        self.assertIn(result["location_report_sha256"], plan["next_safe_actions"][0])
         code, prior = self.call(parent, connection, "--prepare-migration-locations", "--dry-run", *previous,
                                 "--migration-item-ref", failure["item_ref"])
         self.assertEqual((code, prior["selected_item_copies"]), (0, detail["selected_item_copies"]))
-        self.assertEqual(prior["failed_items"][0]["cause_detail"], "원인 확인 불가")
+        self.assertEqual(prior["failed_items"], [failure])
+        from wom_kit import migration_review_control as control
+        with patch.object(control, "location_report_refs", return_value=[]):
+            code, unknown = self.call(parent, connection, "--prepare-migration-locations", "--dry-run", *previous,
+                                      "--migration-item-ref", failure["item_ref"])
+        self.assertEqual(code, 0, unknown)
+        self.assertEqual(unknown["failed_items"][0]["cause_detail"], "원인 확인 불가")
         for flags in (["--dry-run", *previous], ["--prepare-migration-locations", "--dry-run",
                                                 "--previous-ready-selection-sha256", parent],
                       ["--prepare-migration-locations", *previous, "--approve", "--reviewed-by", "person:test",
@@ -211,6 +227,71 @@ class MigrationLocationPreparationTests(fixtures.CurrentGitProjectFixture):
         store.reads.clear()
         code, plan = self.call(parent, connection, "--prepare-migration-locations", "--dry-run")
         self.assertEqual((code, plan["resume_summary"]["full_read_object_count"], store.reads), (0, 0, []))
+
+    def test_batch_boundaries_keep_interrupted_group_and_resume_from_private_result(self):
+        from wom_kit import legacy_cleanup_bound_delete as deletion
+        from wom_kit import migration_review_control as control
+
+        f = self.fixture
+        for index in range(256):
+            (f.source / f"duplicate-{index:03d}.txt").write_bytes(self.copy.read_bytes())
+        parent, connection, store = self.sign_parent()
+        code, prepared = self.prepare(parent, connection)
+        self.assertEqual((code, prepared["ready_copy_count"]), (0, 258))
+        ready = prepared["ready_selection_sha256"]
+        items = control.read(f.root, ready, "batch-selection")["inventory"]["matches"]
+        event = self.project / "other-writer.log"
+        log = self.project / "private" / "review.jsonl"
+        digest = deletion._windows_digest_handle
+        attempted = set()
+        identities = {(item["state"]["identity"]["device"], item["state"]["identity"]["inode"]) for item in items}
+
+        def interrupt_second_group(handle, approved, *, expected_link_count):
+            result = digest(handle, approved, expected_link_count=expected_link_count)
+            # Both the stream verifier and the native delete verify the same
+            # pending handle. Count distinct physical copies, never hash calls.
+            identity = approved.device, approved.inode
+            if expected_link_count == 0 and identity in identities and identity not in attempted:
+                attempted.add(identity)
+                if len(attempted) == 129:
+                    event.write_bytes(b"external change")
+            return result
+
+        with patch.object(deletion, "_windows_digest_handle", side_effect=interrupt_second_group):
+            code, result = self.call(ready, connection, "--approve", "--reviewed-by", "person:test",
+                                     "--expected-manifest-sha256", ready, "--progress-log", str(log))
+        self.assertEqual((code, len(attempted), result["deleted_count"]), (1, 131, 130))
+        self.assertEqual(result["held_reasons"], {"migration_git_review_evidence_changed": 128})
+        self.assertEqual({row["git_check_phase"] for row in result["failed_items"]}, {"before_deletion"})
+        self.assertEqual({row["git_event_id"] for row in result["failed_items"]}, {"2"})
+        self.assertNotIn(event.name, json.dumps(result))
+        self.assertEqual([row["current"] for row in map(json.loads, log.read_text(encoding="utf-8").splitlines())
+                          if row["stage"] == "migration-local-cleanup"], [0, 128, 256, 258])
+        for index, item in enumerate(items):
+            if 128 <= index < 256:
+                self.assertEqual(activity_cleanup.file_state(item["path"]), item["state"])
+            else:
+                self.assertFalse(os.path.lexists(item["path"]))
+        store.reads.clear()
+        code, plan = self.call(parent, connection, "--prepare-migration-locations", "--dry-run",
+                               "--previous-ready-selection-sha256", ready)
+        summary = plan["resume_summary"]
+        self.assertEqual((code, summary["previous_ready_remaining_count"]), (0, 128))
+        self.assertEqual(summary["previous_failure_report_sha256"], result["location_report_sha256"])
+        code, detail = self.call(parent, connection, "--dry-run", "--migration-location-report",
+                                 summary["previous_failure_report_sha256"], "--migration-item-ref",
+                                 summary["previous_ready_remaining_refs"][0])
+        self.assertEqual((code, detail["selected_git_event_path"], detail["deleted_count"]), (0, str(event), 0))
+        self.assertEqual(store.reads, [])
+        code, resumed = self.call(parent, connection, "--prepare-migration-locations", "--approve",
+                                  "--reviewed-by", "person:test", "--expected-manifest-sha256", plan["plan_sha256"])
+        self.assertEqual((code, resumed["ready_copy_count"]), (0, 128))
+        retry = resumed["ready_selection_sha256"]
+        code, done = self.call(retry, connection, "--approve", "--reviewed-by", "person:test",
+                               "--expected-manifest-sha256", retry)
+        self.assertEqual((code, done["deleted_count"], done["cleanup_summary"]["completed_copy_count"]), (0, 128, 258))
+        self.assertFalse(any(os.path.lexists(item["path"]) for item in items))
+        self.assertEqual(event.read_bytes(), b"external change")
 
     def test_previously_registered_location_is_held_if_no_longer_available(self):
         f = self.fixture
