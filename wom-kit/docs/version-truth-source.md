@@ -54,7 +54,7 @@ Previous checkpoint: Status: v0.4.22 project-update failure truth, started-claim
 
 Previous checkpoint: Status: v0.4.21 reopened writers, one-approval intake chain, and session-owned writes
 
-The v0.4.78 checkpoint requires installed-wheel and public release verification.
+Current checkpoint: Status: v0.4.78 conversation permission scope candidate. Installed-wheel and public release verification are pending.
 
 Previous checkpoint: Status: v0.4.45 helper-AI guidance with installed-wheel hash evidence
 
