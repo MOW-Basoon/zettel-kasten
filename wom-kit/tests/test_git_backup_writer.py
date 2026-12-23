@@ -915,25 +915,40 @@ class GitBackupWriterTests(unittest.TestCase):
         return result, attempts
 
     def test_index_lock_held_by_another_git_client_is_retried_and_backup_completes(self) -> None:
-        import threading
-
+        # Schedule the first real add to exit before the stdin worker starts.
+        # On fast hosts this can otherwise depend on thread scheduling.
         lock = self.root / ".git" / "index.lock"
-        timers: list[threading.Timer] = []
+        launched = []
+        original = subprocess.Popen
 
-        def hold_lock_briefly(attempt: int) -> None:
+        def launch(command, *args, **kwargs):
+            process = original(command, *args, **kwargs)
+            if "add" in command and lock.exists() and not launched:
+                launched.append(tuple(command))
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    # A Git version that reads the pathspec first will still
+                    # encounter the held lock after consuming the input.
+                    pass
+                else:
+                    self.assertNotEqual(process.returncode, 0)
+            elif "add" in command and launched:
+                launched.append(tuple(command))
+            return process
+
+        def hold_first_attempt(attempt: int) -> None:
             if attempt == 1:
-                lock.write_bytes(b"")
-                timer = threading.Timer(0.4, lambda: lock.unlink(missing_ok=True))
-                timers.append(timer)
-                timer.start()
+                with lock.open("xb"):
+                    pass
+            elif attempt == 2 and launched:
+                lock.unlink()
 
-        try:
-            result, attempts = self._run_with_real_add_hook(hold_lock_briefly)
-        finally:
-            for timer in timers:
-                timer.join()
+        with patch.object(subprocess, "Popen", new=launch):
+            result, attempts = self._run_with_real_add_hook(hold_first_attempt)
         self.assertTrue(result["ok"], result)
         self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual(launched[0], launched[1])
         self.assertFalse(lock.exists())
         self.assert_remote_matches_head()
 
@@ -959,6 +974,43 @@ class GitBackupWriterTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertGreaterEqual(len(attempts), 2)
         self.assert_remote_matches_head()
+
+    def test_an_interrupted_input_pipe_requires_a_fresh_index_lock_rejection(self) -> None:
+        from wom_kit import archive_services
+
+        index_lock = b"fatal: Unable to create 'synthetic/.git/index.lock': File exists.\n"
+        for kind, error in (
+            ("timeout", index_lock), ("output_cap_exceeded", index_lock),
+            ("stream_read_failed", index_lock), (None, index_lock),
+            ("stdin_write_failed", b""), ("stdin_write_failed", b"fatal: pathspec index.lock not found"),
+            ("stdin_write_failed", index_lock.replace(b"index.lock", b"config.lock")),
+        ):
+            with self.subTest(kind=kind, error=error):
+                def failed(errors):
+                    if kind is not None:
+                        archive_services._wom_kit_git_note_failure(kind)
+                    errors.append(error)
+                    return None
+
+                archive_services._wom_kit_git_note_failure("stdin_write_failed")
+                with patch.object(writer.time, "sleep") as sleep:
+                    self.assertIsNone(writer._GitBackupBackend._git_index_retry(None, failed))
+                sleep.assert_not_called()
+                self.assertEqual(archive_services._wom_kit_git_take_failure(), kind)
+
+        calls = []
+        def reject_then_succeed(errors):
+            calls.append(True)
+            if len(calls) == 1:
+                archive_services._wom_kit_git_note_failure("stdin_write_failed")
+                errors.append(index_lock)
+                return None
+            return 0, b""
+
+        with patch.object(writer.time, "sleep") as sleep:
+            self.assertEqual(writer._GitBackupBackend._git_index_retry(None, reject_then_succeed), (0, b""))
+        sleep.assert_called_once_with(writer._GIT_INDEX_LOCK_RETRY_DELAYS[0])
+        self.assertEqual(len(calls), 2)
 
     def test_other_add_failures_are_not_retried(self) -> None:
         prepared = self.plan_and_prepare()
