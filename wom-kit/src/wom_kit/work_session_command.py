@@ -65,6 +65,7 @@ def dispatch_work_session_management(root, *, action, dry_run=False, approve=Fal
                                      apply=False, resume=False, review_original=False,
                                      client_app_ref=None, task_route_ref=None,
                                      work_session_ref=None, target_app_ref=None, request=None,
+                                     expect_permission_mode=None,
                                      cancel_requested=lambda: False, progress=lambda _event: None):
     """Route only a supported invocation; never infer an app or task selector."""
     resolved = resolve_work_session_mode(action=action, dry_run=dry_run, approve=approve,
@@ -105,6 +106,15 @@ def dispatch_work_session_management(root, *, action, dry_run=False, approve=Fal
         return management_failure("work_session_request_invalid", detail={
             "required_keys": sorted(required_request), "optional_keys": sorted(optional_request),
         } if required_request or optional_request else None)
+    if expect_permission_mode is not None:
+        from .work_session_permission import MODES
+        if (mode not in {"set-permission-mode", "permission_mode_preview"}
+                or type(expect_permission_mode) is not str or expect_permission_mode not in MODES):
+            return management_failure("work_session_request_invalid")
+        if value.get("permission_mode") != expect_permission_mode:
+            return management_failure("work_session_permission_mode_mismatch", detail={
+                "message_ko": "요청한 허용 범위와 설정이 달라 중단했습니다. 기존 권한은 그대로입니다.",
+            })
     if ((action == "handoff" and type(target_app_ref) is not str)
             or (action != "handoff" and target_app_ref is not None)):
         return management_failure("work_session_request_invalid")

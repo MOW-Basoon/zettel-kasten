@@ -75,7 +75,7 @@ CLI_CANONICAL_SHA256 = (
 )
 MCP_COUNT = 129  # v0.4.44: seven IMAP planning previews removed
 MCP_CANONICAL_SHA256 = (
-    "b550e3bd82ee6c4e6443d196e0ddaf9127ae6799988929a77236ebe08ecff8fc"
+    "c4f50041761beb45e7bcbc2b4120be85335dc45638834c895f8332a8abb03212"  # v0.4.78: optional expect_permission_mode
 )
 DB_SOURCE_COUNT = 3
 DB_SOURCE_CANONICAL_SHA256 = (
@@ -83,7 +83,7 @@ DB_SOURCE_CANONICAL_SHA256 = (
 )
 RESOURCE_ADDITIONS = frozenset(
     {
-        "release-notes/v0.4.77.md",
+        "release-notes/v0.4.78.md",
     "schemas/activity-cleanup-request-v1.schema.json",
     "schemas/private-objet-finder-result-v0.2.schema.json",
     "templates/ai-runtime/wom-archive/references/storage-scope.md",
@@ -1208,7 +1208,7 @@ class PrivateObjetMetadataIndexPrivacyGateTests(unittest.TestCase):
             manifest["schema"],
             "wom-kit/package-resource-manifest/v0.1",
         )
-        self.assertEqual(manifest["version"], "0.4.77")
+        self.assertEqual(manifest["version"], "0.4.78")
         self.assertEqual(manifest["file_count"], len(manifest["files"]))
         current_paths = {row["packaged"] for row in manifest["files"]}
         self.assertEqual(

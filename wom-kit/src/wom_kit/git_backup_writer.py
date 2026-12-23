@@ -1772,13 +1772,25 @@ class _GitBackupBackend:
         result: tuple[int, bytes] | None = None
         for delay in (*_GIT_INDEX_LOCK_RETRY_DELAYS, None):
             errors: list[bytes] = []
+            # The bounded runner reports failure per thread. Only this attempt
+            # can establish that a rejected lock closed the pathspec pipe.
+            archive_services._wom_kit_git_take_failure()
             result = run(errors)
-            if (
-                result is None
-                or result[0] == 0
-                or delay is None
-                or not _git_index_lock_transient(b"".join(errors))
-            ):
+            if delay is None or (result is not None and result[0] == 0):
+                return result
+            if result is None:
+                # Git may refuse the index lock and exit before reading stdin.
+                # Do not retry a timeout, a partial write without this exact
+                # rejection, or a diagnostic mentioning an unrelated lock.
+                failure = archive_services._wom_kit_git_take_failure()
+                first = b"".join(errors).partition(b"\n")[0].rstrip(b"\r").lower()
+                if not (failure == "stdin_write_failed"
+                        and first.startswith(b"fatal: unable to create '")
+                        and first.replace(b"\\", b"/").endswith(b"/index.lock': file exists.")):
+                    if failure is not None:
+                        archive_services._wom_kit_git_note_failure(failure)
+                    return None
+            elif not _git_index_lock_transient(b"".join(errors)):
                 return result
             time.sleep(delay)
         return result

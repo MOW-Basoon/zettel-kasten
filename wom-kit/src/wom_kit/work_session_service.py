@@ -403,6 +403,7 @@ def preview_permission_mode(root, *, client_app_ref, task_route_ref, work_sessio
     def run():
         _refs(client_app_ref, task_route_ref, work_session_ref, require_session=True)
         _root(root)
+        from .work_session_permission_summary import setting_summary
         grantable = sorted(member.value for member in permission_mode_module.GRANTABLE_OPERATIONS)
         always_dialog = sorted(member.value for member in permission_mode_module.ALWAYS_DIALOG_OPERATIONS)
         base = {
@@ -435,6 +436,7 @@ def preview_permission_mode(root, *, client_app_ref, task_route_ref, work_sessio
         return {
             **base,
             "ok": True,
+            "permission_summary": setting_summary(grant, preview=True),
             "would_set": (
                 {"mode": permission_mode_module.MODE_MANUAL, "operations": []}
                 if grant is None

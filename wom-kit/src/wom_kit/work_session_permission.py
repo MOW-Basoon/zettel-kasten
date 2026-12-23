@@ -90,6 +90,7 @@ GRANT_REFUSAL_CODES = frozenset({
     "work_session_grant_legacy_shape",
     "work_session_grant_unavailable",
     "work_session_grant_warning_review_required",
+    "work_session_operation_not_granted",
 })
 # Legacy warning review applies only to limited grants. A valid allow_all
 # grant follows the owner's full-access decision without extra dialogs.
@@ -345,6 +346,16 @@ def preview_items(*, archive_identity_sha256: str, permission: dict[str, Any] | 
             kind="grant_box", title=f"{box} · 이 대화의 작업 세션에만 적용 · 프로그램을 다시 시작해도 유지",
         ))
     return items
+
+
+def operation_refusal(grant: SessionPermissionGrant, operation: ExactHumanApprovalOperation,
+                      warning_codes=()) -> str | None:
+    """Same operation and warning rules for a resolved caller and the live broker."""
+    if grant.mode != MODE_ALLOW_ALL and grant_blocking_warnings(warning_codes):
+        return "work_session_grant_warning_review_required"
+    if not grant.permits(operation):
+        return "work_session_operation_not_granted"
+    return None
 
 
 def grant_self_service_refused(context: Any) -> bool:

@@ -50333,9 +50333,12 @@ def mint_zettel_dry_run(
     scratch_cleanup = build_ai_scratch_gc_plan(root, source_path, source_frontmatter, body)
     scratch_would_change = [] if scratch_cleanup.get("blockers") else scratch_cleanup.get("would_change", [])
     current_plan_for_handoff = fidelity_verification.get("current_plan_sha256")
+    from .mint_content_review import mint_content_review_fields
+
     return {
         "ok": not blockers,
         "dry_run": True,
+        **mint_content_review_fields(root, receipt_preview),
         "approval_handoff": _mint_zettel_approval_handoff(
             blocked=bool(blockers),
             has_warnings=bool(warnings),
@@ -144732,7 +144735,11 @@ SESSION_PERMISSION_GUIDANCE = (
     "its grant across new processes and restarts; never store them in "
     "cross-conversation memory or files. Another conversation continues a task "
     "through work-session handoff/accept (one human decision), never by reusing "
-    "the refs."
+    "the refs. For an explicit request to allow all in this conversation, "
+    "use --expect-permission-mode allow_all with permission_mode allow_all and "
+    "operations []. Report result.permission_summary.message_ko. Before work, "
+    "check work-session <archive-root> --action inspect --caller-status "
+    "--check-operation <operation> --format json. Check content separately."
 )
 SESSION_PERMISSION_ATTENTION_NEXT_COMMAND = (
     "archive work-session <archive-root> --action list --kind session --format json"
@@ -144788,7 +144795,7 @@ def write_result_session_permission_attention(archive_root: Path | str) -> dict[
             summary = "No claimed work session runs without a dialog."
         else:
             summary = (
-                f"{active} claimed work session(s) run without a dialog"
+                f"{active} claimed work session(s) have a grant for some or all operations"
                 + (f", {expired} grant(s) expired" if expired else "")
                 + (f", {legacy} grant(s) predate v0.4.34 and ask the dialog again" if legacy else "")
                 + "; review who holds each grant before broad work."

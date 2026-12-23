@@ -64,7 +64,8 @@ def runtime_status(root):
     }
 
 
-def inspect_caller(root, *, session_ref, session_row):
+def inspect_caller(root, *, session_ref, session_row, check_operations=None):
+    from .work_session_permission_summary import caller_summary
     from .operation_observation import inspect as inspect_execution
     context = permission._current_context()
     grant = None
@@ -90,6 +91,7 @@ def inspect_caller(root, *, session_ref, session_row):
     return {
         "schema": "wom-kit/work-session-caller-status/v1",
         "read_only": True,
+        "permission_summary": caller_summary(grant, reason, check_operations=check_operations),
         "recorded_permission": {
             "mode": "manual" if saved is None else saved["mode"],
             "operations": [] if saved is None else list(saved["operations"]),

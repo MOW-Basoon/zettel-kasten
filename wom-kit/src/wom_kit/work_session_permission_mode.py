@@ -150,11 +150,13 @@ def _finish(store, routing, selected, bound, result, *, held, app, route, sessio
         store._require_held_lock(held)
     except Exception:
         raise WorkSessionPermissionModeError("work_session_task_context_changed", original_commit_verified=True) from None
+    from .work_session_permission_summary import setting_summary
     mode = permission_rules.MODE_MANUAL if permission is None else permission["mode"]
     shape = permission_rules.permission_shape(permission)
     return {**result, "schema": "wom-kit/work-session-permission-mode-result/v1",
             "state": "claimed", "permission_mode": mode,
             "permitted_operations": [] if permission is None else list(permission["operations"]),
+            "permission_summary": setting_summary(permission),
             # v0.4.34: the time box the reviewer approved; the secret itself
             # is added once by the service layer, never here.
             "presenter_bound": shape == "v2",
