@@ -21,8 +21,8 @@ description: Inspect/update WOM archives for context recovery, zet reading, capt
    before saying what changed or did not change.
 6. `--reviewed-by person:<id>` names the human who reviewed this exact plan.
    Never promise that an approval window will or will not appear.
-7. Grants survive restarts until released. Export this conversation's three
-   refs in every process. Never share them. Use handoff/accept across chats.
+7. A grant stays with this conversation's session until released, across restarts.
+   Export its three refs in each process. Never share them. Use handoff/accept across chats.
    “이 대화에서 모두 허용” requires `allow_all` and `operations: []`.
    Follow [session guidance](references/credentials-and-sessions.md).
 8. Touch only this conversation's work. Scope uploads, offloads, discards,

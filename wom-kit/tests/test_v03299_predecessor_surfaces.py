@@ -247,7 +247,7 @@ CURRENT_CLI_CANONICAL_SHA256 = (
 )
 CURRENT_MCP_COUNT = 129  # v0.4.44: seven IMAP planning previews removed
 CURRENT_MCP_CANONICAL_SHA256 = (
-    "b550e3bd82ee6c4e6443d196e0ddaf9127ae6799988929a77236ebe08ecff8fc"  # v0.4.44: seven IMAP planning previews removed
+    "c4f50041761beb45e7bcbc2b4120be85335dc45638834c895f8332a8abb03212"  # v0.4.78: optional expect_permission_mode
 )
 MCP_ADDITIONS = {
     "zet_title_remap_write",

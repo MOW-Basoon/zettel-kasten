@@ -757,8 +757,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/SKILL.md",
       "packaged": "templates/ai-runtime/wom-archive/SKILL.md",
-      "bytes": 11177,
-      "sha256": "7451f97ba3040c9456a56b380ca9ecdaa2c13cd42157248681502778d86d1bbe"
+      "bytes": 11200,
+      "sha256": "64de420920019c01ffa93cc53ac852c83eecf786024ed20cf522fc01da0ed261"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/capture-draft-and-publication.md",

@@ -53,6 +53,17 @@ class InvocationEffectTests(unittest.TestCase):
                 ):
                     self.assertIs(result[key], False)
 
+    def test_permission_checks_preserve_read_only_and_setting_effects(self) -> None:
+        inspect = self.resolve("work-session", "--action", "inspect", "--caller-status",
+                               "--check-operation", "mint_zet", "--check-operation", "project_version_update")
+        self.assertEqual(self.effects(inspect), {("local_read", "archive")})
+        self.assertEqual(inspect["human_approval_requirement"], "not_required")
+        setting = self.resolve("work-session", "--action", "set-permission-mode",
+                               "--expect-permission-mode", "allow_all", "--approve", "--request-stdin")
+        self.assertIn(("operational_metadata_write", "archive_session_operations"), self.effects(setting))
+        self.assertEqual(setting["human_approval_requirement"], "required")
+        self.assertFalse(setting["execution_authorized"])
+
     def test_index_is_a_write_despite_no_native_approval_option(self) -> None:
         result = self.resolve("index")
         self.assertEqual(self.effects(result), {
