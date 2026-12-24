@@ -14,6 +14,7 @@ import tempfile
 
 from . import activity_cleanup as activity
 from . import archive_services as services
+from . import cleanup_stream_guard as streams
 from . import legacy_cleanup_bound_delete as bound
 from . import migration_review_control as control
 from .exact_human_approval import PERMISSION_INTERACTIVE_INTENT_MECHANISM
@@ -98,6 +99,12 @@ def _snapshot(path, oid):
 
 
 def _reason(reason):
+    if reason == streams.ZONE:
+        return "Windows 출처 표시를 본문만으로는 복원할 수 없습니다. 표시를 유지하고 해당 사본을 보존하세요."
+    if reason == streams.NAMED:
+        return "Windows 보조 스트림을 본문만으로는 복원할 수 없습니다. 보조 정보와 사본을 함께 보존하세요."
+    if reason == streams.UNKNOWN:
+        return "Windows 보조 스트림 목록을 확인할 수 없습니다. 파일을 보존하고 접근 상태를 확인하세요."
     if reason == "staged_migration_dependency":
         return "이관 작업의 사본 또는 복구에 필요한 경로입니다. 원래 이관 목록과 함께 보존하세요."
     if reason == "staged_unfinished_operation":
@@ -115,6 +122,12 @@ def _hold(number, reason):
     return {"number": number, "reason_code": reason, "next_safe_action": _reason(reason)}
 
 
+def _require_body_only(path):
+    reason = streams.stream_hold_reason(path)
+    if reason:
+        raise Error(reason)
+
+
 def _select(index, root, folder, row, entry, number, copies, require_migration):
     path = folder / row["path"]
     _require(path.is_relative_to(folder) and ".." not in path.parts and ".git" not in
@@ -122,6 +135,7 @@ def _select(index, root, folder, row, entry, number, copies, require_migration):
     _require(entry["reason_code"] == "objet_bytes_manifest_store_and_receipt_verified"
              and row["status"] == "preserved", entry["reason_code"])
     oid = row["object_id"]
+    _require_body_only(path)
     target = _snapshot(path, oid)
     size = target["state"]["size"]
     reason, proof = index.check(path, oid, size)
@@ -245,6 +259,7 @@ def _public(material):
             "staged_selection_sha256": sha, "plan_sha256": sha,
             "planned_copy_count": len(items), "held_count": len(material["held"]),
             "failed_items": material["held"], "planned_local_bytes_freed": sum(_size(i) for i in items),
+            "held_reasons": dict(Counter(i["reason_code"] for i in material["held"])),
             "planned_items": [{"number": i["number"], "bytes": _size(i)} for i in items],
             "retained": {"managed_copy_count": len(items), "managed_selected_bytes": 0,
                          "migration_copy_count": len(items) if material["migration_checked"] else None,
@@ -355,6 +370,9 @@ def _guard(root, approval, claim, reviewer):
 def _remove(root, folder, item, index, sha, authorize, lease):
     path = _location(folder, item)
     _require(not _absent(path), "staged_cleanup_absent_without_done")
+    # Older previews and a stream added after review must stop before
+    # intent. The bound deletion still rechecks on the actual handle.
+    _require_body_only(path)
     target = item["target"]["state"]
     _require(activity.file_state(path) == target, "staged_cleanup_target_changed")
     reason, current = index.check(path, item["object_id"], target["size"])
@@ -383,6 +401,10 @@ def _remove(root, folder, item, index, sha, authorize, lease):
 
 def _observed_hold(exc):
     code = getattr(exc, "code", "")
+    if code == "legacy_cleanup_bound_alternate_data_stream":
+        return streams.NAMED
+    if code.startswith("legacy_cleanup_bound_win32_stream_inventory_"):
+        return streams.UNKNOWN
     if code.startswith("legacy_cleanup_") or isinstance(exc, PermissionError):
         code = "staged_cleanup_locked_or_changed"
     return code or "staged_cleanup_path_unavailable"
@@ -525,7 +547,9 @@ def _recovery(root, material, number):
     _require(item and _done(root, sha, item), "staged_cleanup_no_done_receipt")
     path = _location(Path(material["folder"]), item)
     _require(_absent(path), "staged_cleanup_destination_occupied")
-    managed = _snapshot(_managed(root, item["object_id"]), item["object_id"])
+    managed_path = _managed(root, item["object_id"])
+    _require(not _absent(managed_path), "staged_cleanup_managed_restore_required")
+    managed = _snapshot(managed_path, item["object_id"])
     return {"schema": SCHEMA + "/restore", "selection": sha, "item": item,
             "source": managed, "destination": str(path)}
 
@@ -593,7 +617,18 @@ def run(args, progress, approve):
     _require(not restore or args.dry_run or args.approve, "staged_cleanup_restore_mode_invalid")
     if args.status or (not restore and _read(root, sha, "result")):
         return _review(root, material)
-    request = _recovery(root, material, args.restore_item) if restore else material
+    try:
+        request = _recovery(root, material, args.restore_item) if restore else material
+    except Error as exc:
+        if exc.code != "staged_cleanup_managed_restore_required" or not restore:
+            raise
+        return {"ok": False, "dry_run": bool(args.dry_run), "state": "managed_restore_required",
+                "reason_codes": [exc.code], "number": args.restore_item,
+                "remote_requests": 0, "deletion_performed": False,
+                "next_safe_actions": [
+                    "관리본이 로컬에 없습니다. 원격 보존 기록을 확인하고 object-storage-restore --dry-run으로 "
+                    "같은 오브제의 관리본 복원을 검토하세요. 관리본을 복원한 뒤 같은 선택값과 "
+                    "--restore-item 번호로 대기본 복원을 다시 미리 보세요."]}
     expected = binding(request)
     if args.dry_run:
         return {"ok": True, "dry_run": True, "plan_sha256": expected.plan_sha256,

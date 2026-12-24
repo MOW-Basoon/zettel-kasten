@@ -26,6 +26,15 @@ from .operator_feedback_body import _BodyContractError, _require_effective_gitig
 PLAN_SCHEMA = "wom-kit/object-storage-open-plan/v1"
 RESULT_SCHEMA = "wom-kit/object-storage-open-result/v1"
 DEFAULT_TTL_SECONDS = 900
+_BROWSER_DELIVERY = {
+    "delivery": "browser",
+    "wom_managed_local_copy_created": False,
+    "browser_cache_cleanup_guaranteed": False,
+    "temporary_copy_policy": (
+        "WOM passes a short-lived link directly to the browser. "
+        "Browser downloads and cached copies can remain after the link expires."
+    ),
+}
 INLINE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp",
                                 "application/pdf", "audio/mpeg", "audio/ogg", "video/mp4", "video/webm"})
 
@@ -52,11 +61,15 @@ def _prepare(root, *, object_id, store_ref, ttl_seconds, provider_kind, remote_b
     except Exception:
         raise ObjectStorageOpenError("object_storage_open_manifest_unreadable") from None
     candidates = []
+    selected_sizes = set()
     for row in rows:
         if not isinstance(row, dict):
             raise ObjectStorageOpenError("object_storage_open_manifest_invalid")
         if row.get("object_id") != object_id:
             continue
+        size = row.get("size_bytes")
+        if type(size) is int and size >= 0:
+            selected_sizes.add(size)
         for location in row.get("locations", []) or []:
             if (isinstance(location, dict) and location.get("provider") == "object_storage"
                     and location.get("store_ref") == store_ref and location.get("provider_kind") == provider_kind
@@ -64,7 +77,6 @@ def _prepare(root, *, object_id, store_ref, ttl_seconds, provider_kind, remote_b
                     and location.get("provider_confirmation_by_wom_kit") is True
                     and location.get("remote_key_verified") is True):
                 key = cleanup._key(location.get("remote_key"))
-                size = row.get("size_bytes")
                 if type(size) is not int or size < 0:
                     raise ObjectStorageOpenError("object_storage_open_identity_missing")
                 candidate = {"remote_key": key, "object_id": object_id, "size": size}
@@ -73,6 +85,12 @@ def _prepare(root, *, object_id, store_ref, ttl_seconds, provider_kind, remote_b
                     candidate["inline_media_type"] = mime
                 if candidate not in candidates:
                     candidates.append(candidate)
+    if not candidates and len(selected_sizes) == 1:
+        from .object_storage_restore import _pending_adoption_hints
+
+        if _pending_adoption_hints(root, {object_id: next(iter(selected_sizes))},
+                                   provider_kind=provider_kind, store_ref=store_ref):
+            raise ObjectStorageOpenError("object_storage_open_adoption_projection_pending")
     if len(candidates) != 1:
         raise ObjectStorageOpenError("object_storage_open_remote_location_ambiguous" if candidates else "object_storage_open_remote_location_missing")
     target = candidates[0]
@@ -92,7 +110,7 @@ def plan_open(archive_root, *, object_id, store_ref, remote_binding, ttl_seconds
     root = cleanup._root(archive_root)
     target, binding = _prepare(root, object_id=object_id, store_ref=store_ref, ttl_seconds=ttl_seconds, provider_kind=provider_kind, remote_binding=remote_binding)
     return {"schema": PLAN_SCHEMA, "ok": True, "blockers": [], "state": "ready", "plan_sha256": cleanup._digest(binding),
-            "ttl_seconds": ttl_seconds, "delivery": "browser", "whole_get_required": True,
+            "ttl_seconds": ttl_seconds, **_BROWSER_DELIVERY, "whole_get_required": True,
             "private_values_echoed": False, "signed_url_returned": False}
 
 
@@ -219,7 +237,7 @@ def execute_open_approved(archive_root, *, object_id, store_ref, remote_binding,
         digest = cleanup._digest(intent)
         receipts = {opened: {**base, "schema": "wom-kit/object-storage-open-receipt/v1",
                              "intent_sha256": digest, "opened": opened} for opened in (True, False)}
-        public = {"schema": RESULT_SCHEMA, "expires_at": expires, "ttl_seconds": ttl_seconds,
+        public = {"schema": RESULT_SCHEMA, **_BROWSER_DELIVERY, "expires_at": expires, "ttl_seconds": ttl_seconds,
                   "remote_bytes_verified": True, "signed_url_returned": False, "private_values_echoed": False}
         try:
             with exact_operation_writer_lock(root):

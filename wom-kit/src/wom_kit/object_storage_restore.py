@@ -231,6 +231,72 @@ def _remote_location(
     return matches[0]
 
 
+ADOPTION_RECOVERY_PREVIEW = (
+    "archive object-storage-adopt-existing <archive-root> --formal-adoption --recovery-status "
+    "--dry-run --expected-manifest-sha256 <original-manifest-sha256> "
+    "--reviewed-by <same-reviewer> --format json"
+)
+
+
+def _pending_adoption_hints(root, missing, *, provider_kind, store_ref):
+    """Read location-only hints once. They never supply a key or authorize a GET.
+
+    Historical adoption receipts can outlive the projected location. Only
+    the adoption recovery command can authenticate their plan and journal.
+    """
+    if not missing:
+        return set()
+    from . import object_storage_adoption as adoption
+    from .exact_operation_manifest import _read_plain_file
+
+    found = set()
+    try:
+        directory = archive_services.archive_internal_path(root, adoption.RECEIPT_ROOT)
+        if not directory.is_dir():
+            return found
+        paths = archive_services.safe_archive_glob(directory, "*.json", root, recursive=False)
+    except (OSError, ValueError, archive_services.ArchiveServiceError):
+        return found
+    for path in paths:
+        oid = "sha256:" + path.name.partition(".")[0]
+        if oid not in missing or oid in found:
+            continue
+        try:
+            receipt = preservation._strict_json(
+                _read_plain_file(path, max_bytes=_MAX_RECEIPT_BYTES, heartbeat=lambda: None)
+            )
+            inventory = receipt.get("source_inventory_sha256")
+            key = receipt.get("remote_key")
+            if (
+                not isinstance(inventory, str) or not _SHA256_RE.fullmatch(inventory)
+                or path.name != Path(adoption._receipt_relative(oid, inventory)).name
+                or not archive_services.safe_object_storage_remote_key(key)
+                or receipt.get("schema_version") != adoption.RECEIPT_SCHEMA
+                or receipt.get("formal_adoption_status") != "verified_pending_manifest_projection"
+                or receipt.get("classification") != "pending_formal_adoption"
+                or receipt.get("formal_adoption_eligible") is not True
+                or receipt.get("remote_key_verified") is not True
+                or receipt.get("provider_confirmation_by_wom_kit") is not True
+                or receipt.get("byte_verification_by_wom_kit") is not False
+                or receipt.get("remote_key_verification") != "presence_size"
+                or receipt.get("object_id") != oid or receipt.get("content_sha256") != oid
+                or receipt.get("provider_kind") != provider_kind or receipt.get("store_ref") != store_ref
+                or type(receipt.get("size_bytes")) is not int or receipt["size_bytes"] != missing[oid]
+                or receipt.get("remote_key_sha256") != adoption._sha(key)
+            ):
+                continue
+            token = adoption._receipt_token(
+                object_id=oid, size_bytes=missing[oid], provider_kind=provider_kind,
+                store_ref=store_ref, remote_key=key, classification="pending_formal_adoption",
+                source_inventory_sha256=inventory,
+            )
+            if receipt.get("receipt_state_sha256") == adoption._sha_bytes(token):
+                found.add(oid)
+        except (OSError, ValueError, RuntimeError, RecursionError, TypeError):
+            continue
+    return found
+
+
 def _preservation_receipt_remote_key(
     root: Path, object_id: str, *, provider_kind: str, store_ref: str
 ) -> str | None:
@@ -346,6 +412,29 @@ def _receipt_relative(object_id: str, source_inventory_sha256: str) -> str:
     return f"{RECEIPT_ROOT}/{digest}.{inventory[:16]}.json"
 
 
+def _receipt_slot(object_id: str, inventory: str, token: bytes, generation: int) -> str:
+    # Slot zero is the exact historical reference, still accepted on resume.
+    # New checks bind the mode, provider and key, even on unchanged manifests.
+    if generation:
+        inventory = _sha({"state": _sha_bytes(token), "generation": generation})
+    return _receipt_relative(object_id, inventory)
+
+
+def _available_slot(root, object_id, inventory, token, mode):
+    # A completed check is historical, never evidence of the current version.
+    # Fresh approvals must neither overwrite nor silently replay it.
+    for generation in range(1 if mode == MODE_VERIFY_ONLY else 0, 65536):
+        relative = _receipt_slot(object_id, inventory, token, generation)
+        path = archive_services.archive_internal_path(root, relative)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return relative, generation
+        except OSError:
+            raise _fail("object_storage_restore_receipt_conflict") from None
+    raise _fail("object_storage_restore_receipt_conflict")
+
+
 def _source_token(
     *,
     object_id: str,
@@ -392,6 +481,7 @@ def _receipt_token(
     remote_key: str,
     mode: str,
     source_inventory_sha256: str,
+    allow_revalidation: bool = False,
 ) -> bytes:
     return _canonical(
         {
@@ -403,7 +493,9 @@ def _receipt_token(
             "remote_key_sha256": _sha(remote_key),
             "mode": mode,
             "source_inventory_sha256": source_inventory_sha256,
-            "remote_verification": "get_rehash_whole_object",
+            "remote_verification": (
+                "whole_get_or_authenticated_revalidation" if allow_revalidation else "get_rehash_whole_object"
+            ),
             "terminal_statuses": sorted(_TERMINAL_STATUSES),
         }
     )
@@ -435,6 +527,7 @@ class RestoreSpec:
     receipt_token: bytes
     source_token: bytes
     target_identity_sha256: str
+    receipt_generation: int = 0
 
     @property
     def needs_local_location(self) -> bool:
@@ -557,7 +650,14 @@ class ObjectStorageRestorePlan:
     def approveable(self) -> bool:
         return self.manifest is not None and bool(self.specs)
 
+    def require_current_index_for_location_write(self) -> None:
+        # Canonical zet edits can invalidate the generated index. Fail before
+        # approval, retaining the writer's independent check under the lease.
+        # Reading remote bytes requires no index mutation.
+        _require_manifest_index_authority(self)
+
     def public_document(self) -> dict[str, Any]:
+        budget_bytes = sum(spec.size_bytes for spec in self.specs)
         state = "ready_for_exact_human_approval" if self.approveable else "no_restore_targets"
         reason = "object_storage_restore_ready" if self.approveable else "object_storage_restore_no_writes"
         next_actions: list[str] = []
@@ -573,8 +673,25 @@ class ObjectStorageRestorePlan:
             )
         if int(self.counts["remote_evidence_missing_count"]):
             next_actions.append(
-                "Objects without a WOM-verified wom_uploaded location for this store cannot be restored; "
-                "formal adoption or a WOM upload must record the remote bytes first."
+                "No current location evidence for these objects. They were not queried. "
+                "This does not mean the provider is missing the bytes."
+            )
+            if self.counts.get("pending_adoption_hint_count"):
+                next_actions.extend([
+                    "Check prior location receipts against the original approval and journal. "
+                    "They do not prove byte identity or authorize access.",
+                    ADOPTION_RECOVERY_PREVIEW,
+                ])
+            if self.counts.get("missing_without_adoption_hint_count"):
+                next_actions.append(
+                    "For other objects, review the original key map and current registered store "
+                    "with object-storage-adopt-existing --formal-adoption --dry-run."
+                )
+        if self.mode == MODE_VERIFY_ONLY and self.approveable:
+            next_actions.append(
+                "Budget a whole read per target. Location, size and historical checks alone cannot "
+                "prove current bytes. Only an authenticated same-store, key, size and digest proof "
+                "with a current conditional version match can save a download."
             )
         if self.counts.get("ledger_managed_copy_count") and self.mode == MODE_RESTORE:
             next_actions.append(
@@ -603,6 +720,23 @@ class ObjectStorageRestorePlan:
             **{str(key): int(value) for key, value in self.counts.items()},
             "planned_object_count": len(self.specs),
             "planned_download_bytes": sum(spec.size_bytes for spec in self.specs),
+            "full_read_budget_count": len(self.specs),
+            "full_read_budget_bytes": budget_bytes,
+            "remote_read_budget": {
+                "unique_object_count": len(self.specs),
+                "maximum_full_read_bytes": budget_bytes,
+                "retry_traffic_included": False,
+                "size_only_is_content_proof": False,
+                "reuse_requires_current_validator_and_bound_proof": self.mode == MODE_VERIFY_ONLY,
+                "reason": ("current_byte_identity_unconfirmed" if self.mode == MODE_VERIFY_ONLY
+                           else "download_for_local_restore"),
+            },
+            "local_destination_checked": self.mode == MODE_RESTORE,
+            "remote_absence_checked": False,
+            "temporary_copy_policy": (
+                "stream_digest_without_local_restore" if self.mode == MODE_VERIFY_ONLY
+                else "private_create_only_sink_then_managed_copy"
+            ),
             "manifest_rewrite_planned_count": 1 if self.batch_specs else 0,
             "per_object_manifest_rewrite_planned_count": 0,
             "provider_get_calls_per_object": 1,
@@ -707,6 +841,11 @@ def _build_plan(
         lambda: progress("restore-inventory", "hashing local bytes", None, None)
     )
     specs: list[RestoreSpec] = []
+    missing = {}
+    counts.update({
+        "other_store_evidence_count": 0, "declared_only_count": 0,
+        "presence_size_target_count": 0, "presence_size_target_bytes": 0,
+    })
     if selected_only is not None and selected_only not in groups:
         counts["selected_object_not_found_count"] = 1
     for object_id in sorted(groups):
@@ -741,6 +880,14 @@ def _build_plan(
                 remote_source_kind = REMOTE_SOURCE_PRESERVED
             if remote_key is None:
                 counts["remote_evidence_missing_count"] += 1
+                missing[object_id] = size_bytes
+                locations = [loc for row in group for loc in _locations(row)
+                             if loc.get("provider") == "object_storage"]
+                if any(loc.get("availability") == "wom_uploaded"
+                       and loc.get("store_ref") != normalized_store for loc in locations):
+                    counts["other_store_evidence_count"] += 1
+                elif any(loc.get("availability") == "declared_uploaded" for loc in locations):
+                    counts["declared_only_count"] += 1
                 continue
             logical_key = _logical_key(object_id)
             local_state = "absent"
@@ -748,11 +895,11 @@ def _build_plan(
                 state = _local_location_state(row, logical_key)
                 if state == "available" or (state == "offloaded" and local_state == "absent"):
                     local_state = state
-            destination = _destination_state(root, object_id, size_bytes, heartbeat=heartbeat)
-            if destination == "conflict":
-                counts["local_conflict_count"] += 1
-                continue
             if mode == MODE_RESTORE:
+                destination = _destination_state(root, object_id, size_bytes, heartbeat=heartbeat)
+                if destination == "conflict":
+                    counts["local_conflict_count"] += 1
+                    continue
                 sources = binding.provenance_sources(group)
                 ledger_candidate = binding.ledger_row(group) is not None
                 if binding.LEDGER_SOURCE in sources:
@@ -760,13 +907,6 @@ def _build_plan(
                 if destination == "present_verified" and local_state == "available":
                     counts["already_present_count"] += 1
                     continue
-                private_available = (selected_only != object_id or not ledger_candidate
-                    or binding.private_record_available(root, _receipt_relative(object_id, inventory_sha256)))
-                if (remote_source_kind != REMOTE_SOURCE_WOM_UPLOADED or
-                        (not sources <= binding.OFFLOADABLE_PROVENANCE_SOURCES and
-                         (not ledger_candidate or local_state == "available" or destination == "present_verified"
-                          or not private_available))):
-                    counts["managed_copy_cleanup_protected_count"] += 1
                 counts["restore_target_count"] += 1
                 if local_state == "absent":
                     counts["local_location_add_count"] += 1
@@ -776,6 +916,9 @@ def _build_plan(
                 counts["verify_target_count"] += 1
             if remote_source_kind == REMOTE_SOURCE_WOM_UPLOADED:
                 counts["wom_uploaded_source_count"] += 1
+                if remote.get("remote_key_verification") == "presence_size":
+                    counts["presence_size_target_count"] += 1
+                    counts["presence_size_target_bytes"] += size_bytes
             else:
                 counts["bytes_preserved_receipt_source_count"] += 1
             source_token = _source_token(
@@ -785,7 +928,22 @@ def _build_plan(
                 mode=mode,
                 remote_source_kind=remote_source_kind,
             )
-            receipt_relative = _receipt_relative(object_id, inventory_sha256)
+            receipt_token = _receipt_token(
+                object_id=object_id, size_bytes=size_bytes, provider_kind=normalized_provider,
+                store_ref=normalized_store, remote_key=remote_key, mode=mode,
+                source_inventory_sha256=inventory_sha256, allow_revalidation=mode == MODE_VERIFY_ONLY,
+            )
+            receipt_relative, generation = _available_slot(
+                root, object_id, inventory_sha256, receipt_token, mode
+            )
+            if mode == MODE_RESTORE:
+                private_available = (selected_only != object_id or not ledger_candidate
+                    or binding.private_record_available(root, receipt_relative))
+                if (remote_source_kind != REMOTE_SOURCE_WOM_UPLOADED or
+                        (not sources <= binding.OFFLOADABLE_PROVENANCE_SOURCES and
+                         (not ledger_candidate or local_state == "available" or destination == "present_verified"
+                          or not private_available))):
+                    counts["managed_copy_cleanup_protected_count"] += 1
             specs.append(
                 RestoreSpec(
                     object_id=object_id,
@@ -795,15 +953,8 @@ def _build_plan(
                     local_relative=logical_key,
                     local_location_state=local_state,
                     receipt_relative=receipt_relative,
-                    receipt_token=_receipt_token(
-                        object_id=object_id,
-                        size_bytes=size_bytes,
-                        provider_kind=normalized_provider,
-                        store_ref=normalized_store,
-                        remote_key=remote_key,
-                        mode=mode,
-                        source_inventory_sha256=inventory_sha256,
-                    ),
+                    receipt_token=receipt_token,
+                    receipt_generation=generation,
                     source_token=source_token,
                     target_identity_sha256=_target_identity(
                         archive_id=archive_id,
@@ -813,6 +964,13 @@ def _build_plan(
                     ),
                 )
             )
+    pending = _pending_adoption_hints(
+        root, missing, provider_kind=normalized_provider, store_ref=normalized_store
+    )
+    counts["pending_adoption_hint_count"] = len(pending)
+    counts["pending_adoption_hint_bytes"] = sum(missing[oid] for oid in pending)
+    counts["missing_without_adoption_hint_count"] = len(missing) - len(pending)
+    counts["missing_without_adoption_hint_bytes"] = sum(missing.values()) - counts["pending_adoption_hint_bytes"]
     if max_objects is not None and len(specs) > max_objects:
         raise _fail("object_storage_restore_plan_invalid")
     manifest = _manifest_for_specs(archive_id, specs, mode=mode, scope=scope, concurrent=True)
@@ -866,12 +1024,27 @@ def _receipt_document(
     completed_at: str,
     remote_state: str,
     review_reason: str | None,
+    verification_kind: str = "get_rehash_whole_object",
 ) -> dict[str, Any]:
+    if verification_kind != "get_rehash_whole_object" and not (
+        verification_kind == "authenticated_whole_get_revalidated"
+        and plan.mode == MODE_VERIFY_ONLY and spec.receipt_generation
+        and restore_status == STATUS_REMOTE_VERIFIED and remote_state == "verified_match"
+        and review_reason is None
+    ):
+        raise _fail("object_storage_restore_receipt_conflict")
     if restore_status not in _TERMINAL_STATUSES:
         raise _fail("object_storage_restore_receipt_conflict")
     if review_reason is not None and review_reason not in _REVIEW_REASONS:
         raise _fail("object_storage_restore_receipt_conflict")
     if remote_state not in {"verified_match", "absent", "size_mismatch", "checksum_mismatch", "not_queried"}:
+        raise _fail("object_storage_restore_receipt_conflict")
+    if restore_status == STATUS_REVIEW_REQUIRED:
+        if review_reason is None or review_reason != "remote_" + remote_state:
+            raise _fail("object_storage_restore_receipt_conflict")
+    elif (review_reason is not None
+          or (plan.mode == MODE_VERIFY_ONLY) != (restore_status == STATUS_REMOTE_VERIFIED)
+          or remote_state != ("not_queried" if restore_status == STATUS_ALREADY_PRESENT else "verified_match")):
         raise _fail("object_storage_restore_receipt_conflict")
     local_written = restore_status == STATUS_BYTES_RESTORED
     return {
@@ -892,7 +1065,7 @@ def _receipt_document(
         "remote_verification": {
             "performed": remote_state != "not_queried",
             "state": remote_state,
-            "verification_kind": "get_rehash_whole_object",
+            "verification_kind": verification_kind,
             "size_match": remote_state == "verified_match",
             "whole_object_sha256_match": remote_state == "verified_match",
         },
@@ -936,6 +1109,7 @@ def _read_receipt(plan: ObjectStorageRestorePlan, spec: RestoreSpec) -> dict[str
         completed_at=completed_at,
         remote_state=remote_state,
         review_reason=review_reason if review_reason is None else str(review_reason),
+        verification_kind=document["remote_verification"].get("verification_kind"),
     )
     if document != expected:
         raise _fail("object_storage_restore_receipt_conflict")
@@ -949,6 +1123,7 @@ def _create_receipt(
     restore_status: str,
     remote_state: str,
     review_reason: str | None,
+    verification_kind: str = "get_rehash_whole_object",
 ) -> dict[str, Any]:
     existing = _read_receipt(plan, spec)
     if existing is not None:
@@ -960,6 +1135,7 @@ def _create_receipt(
         completed_at=_now_iso(),
         remote_state=remote_state,
         review_reason=review_reason,
+        verification_kind=verification_kind,
     )
     preservation._create_or_match_receipt(
         plan.archive_root,
@@ -999,8 +1175,8 @@ def _fetch_and_promote(
     with exact_operation_writer_lock(root, timeout_seconds=30) if plan.concurrent else nullcontext():
         _assert_disposal_available(plan, specs=(spec,))
     digest = spec.object_id.removeprefix("sha256:")
-    destination = archive_services.archive_internal_path(root, spec.local_relative)
     if plan.mode == MODE_RESTORE:
+        destination = archive_services.archive_internal_path(root, spec.local_relative)
         state = _destination_state(root, spec.object_id, spec.size_bytes, heartbeat=heartbeat)
         if state == "conflict":
             raise _fail("object_storage_restore_local_conflict")
@@ -1042,10 +1218,19 @@ def _fetch_and_promote(
     if result.get("checksum_match") is not True:
         return STATUS_REVIEW_REQUIRED, "checksum_mismatch", "remote_checksum_mismatch"
     if plan.mode == MODE_VERIFY_ONLY:
+        # Compatibility for get_object-only adapters. The supported S3 route
+        # hashes a stream without creating a verification file.
+        if result.get("sink_written") is not True:
+            raise _fail("object_storage_restore_remote_unavailable")
         try:
-            sink.unlink()
-        except OSError:
-            pass
+            observed, size = _hash_file(sink, heartbeat=heartbeat)
+        finally:
+            try:
+                sink.unlink()
+            except OSError:
+                raise _fail("object_storage_restore_local_write_failed") from None
+        if size != spec.size_bytes or not hmac.compare_digest(observed, digest):
+            raise _fail("object_storage_restore_local_write_failed")
         return STATUS_REMOTE_VERIFIED, "verified_match", None
     if result.get("sink_written") is not True:
         raise _fail("object_storage_restore_remote_unavailable")
@@ -1514,13 +1699,44 @@ class _Verifier:
         raise ValueError("read boundary")
 
 
+def _verify_remote_stream(plan, spec, verifier, *, heartbeat):
+    # Only a valid, private whole-GET proof plus a fresh conditional HEAD
+    # can replace the read. A changed validator forces a full new GET.
+    with exact_operation_writer_lock(plan.archive_root, timeout_seconds=30) if plan.concurrent else nullcontext():
+        _assert_disposal_available(plan, specs=(spec,))
+    checked = verifier.verify(
+        key=spec.remote_key, object_id=spec.object_id, size=spec.size_bytes,
+        heartbeat=heartbeat, require_current=True,
+    )
+    state = checked.get("state")
+    if state == "verified_match":
+        if checked.get("method") == "conditional_head":
+            return STATUS_REMOTE_VERIFIED, state, None, "authenticated_whole_get_revalidated"
+        if checked.get("method") == "whole_get":
+            return STATUS_REMOTE_VERIFIED, state, None, "get_rehash_whole_object"
+    if state in {"absent", "size_mismatch", "checksum_mismatch"}:
+        return STATUS_REVIEW_REQUIRED, state, "remote_" + state, "get_rehash_whole_object"
+    raise _fail("object_storage_restore_remote_unavailable")
+
+
 class _Writer:
-    def __init__(self, plan: ObjectStorageRestorePlan, transport: archive_services.ObjectStorageTransport) -> None:
+    def __init__(self, plan: ObjectStorageRestorePlan, transport: archive_services.ObjectStorageTransport,
+                 *, execution_sha256: str) -> None:
         self.plan = plan
         self.transport = transport
         self.by_target = {spec.receipt_relative: spec for spec in plan.specs}
         self.status_counts: dict[str, int] = {status: 0 for status in sorted(_TERMINAL_STATUSES)}
         self.provider_get_count = 0
+        self.verifier = None
+        if (plan.mode == MODE_VERIFY_ONLY and callable(getattr(transport, "preservation_binding", None))
+                and callable(getattr(transport, "head_object", None))
+                and all(spec.receipt_generation for spec in plan.specs)):
+            from .remote_preservation_proof import PreservationVerifier, ProofStore
+            self.verifier = PreservationVerifier(
+                transport, store_ref=plan.store_ref, execution_sha256=execution_sha256,
+                proof_store=ProofStore(plan.archive_root), retry_transient_reads=True,
+            )
+        self.review_counts = {reason: 0 for reason in sorted(_REVIEW_REASONS)}
         self.receipts_created_count = 0
         self.manifest_update_count = 0
         self.manifest_index_lifecycle = _ManifestIndexLifecycle()
@@ -1553,18 +1769,28 @@ class _Writer:
             captured = []
             eligible = (ledger is not None and spec.needs_local_location
                         and spec.remote_source_kind == REMOTE_SOURCE_WOM_UPLOADED)
-            restore_status, remote_state, review_reason = _fetch_and_promote(
-                self.plan, spec, self.transport, heartbeat=heartbeat,
-                record_promoted_identity=captured.append if eligible else None)
-            if remote_state != "not_queried":
-                self.provider_get_count += 1
+            verification_kind = "get_rehash_whole_object"
+            if self.verifier is not None:
+                restore_status, remote_state, review_reason, verification_kind = _verify_remote_stream(
+                    self.plan, spec, self.verifier, heartbeat=heartbeat
+                )
+                self.provider_get_count = self.verifier.full_get_count
+            else:
+                restore_status, remote_state, review_reason = _fetch_and_promote(
+                    self.plan, spec, self.transport, heartbeat=heartbeat,
+                    record_promoted_identity=captured.append if eligible else None)
+                if remote_state != "not_queried":
+                    self.provider_get_count += 1
             receipt = _create_receipt(
                 self.plan,
                 spec,
                 restore_status=restore_status,
                 remote_state=remote_state,
                 review_reason=review_reason,
+                verification_kind=verification_kind,
             )
+            if review_reason:
+                self.review_counts[review_reason] += 1
             if spec.object_id in self.ledger_candidates and restore_status == STATUS_BYTES_RESTORED:
                 if captured and binding.record(self.plan.archive_root, spec, receipt, ledger, captured[0]):
                     self.bound_restores += 1
@@ -1680,6 +1906,7 @@ def _control_document(plan: ObjectStorageRestorePlan) -> dict[str, Any]:
                 "local_relative": spec.local_relative,
                 "local_location_state": spec.local_location_state,
                 "receipt_relative": spec.receipt_relative,
+                **({"receipt_generation": spec.receipt_generation} if spec.receipt_generation else {}),
                 "receipt_token_sha256": _sha_bytes(spec.receipt_token),
                 "source_token_sha256": _sha_bytes(spec.source_token),
                 "target_identity_sha256": spec.target_identity_sha256,
@@ -1764,6 +1991,7 @@ def load_object_storage_restore_plan(
             local_relative = raw_spec["local_relative"]
             local_state = raw_spec["local_location_state"]
             receipt_relative = raw_spec["receipt_relative"]
+            generation = raw_spec.get("receipt_generation", 0)
             group = groups[object_id]
         except Exception:
             raise _fail("object_storage_restore_control_invalid") from None
@@ -1792,6 +2020,7 @@ def load_object_storage_restore_plan(
             remote_key=remote_key,
             mode=mode,
             source_inventory_sha256=inventory_sha,
+            allow_revalidation=mode == MODE_VERIFY_ONLY and bool(generation),
         )
         identity = _target_identity(
             archive_id=archive_id,
@@ -1800,7 +2029,8 @@ def load_object_storage_restore_plan(
             source_token=source_token,
         )
         if (
-            receipt_relative != _receipt_relative(object_id, inventory_sha)
+            type(generation) is not int or not 0 <= generation < 65536
+            or receipt_relative != _receipt_slot(object_id, inventory_sha, receipt_token, generation)
             or raw_spec.get("receipt_token_sha256") != _sha_bytes(receipt_token)
             or raw_spec.get("source_token_sha256") != _sha_bytes(source_token)
             or raw_spec.get("target_identity_sha256") != identity
@@ -1816,6 +2046,7 @@ def load_object_storage_restore_plan(
                 local_location_state=local_state,
                 receipt_relative=receipt_relative,
                 receipt_token=receipt_token,
+                receipt_generation=generation,
                 source_token=source_token,
                 target_identity_sha256=identity,
             )
@@ -1888,6 +2119,20 @@ def _fresh_revalidated(plan: ObjectStorageRestorePlan) -> ObjectStorageRestorePl
 
 def _result_document(plan: ObjectStorageRestorePlan, core: Mapping[str, Any], writer: _Writer) -> dict[str, Any]:
     completed = core.get("status") == "completed"
+    outcomes = dict(writer.status_counts)
+    reviews = dict(writer.review_counts)
+    if completed and writer.receipts_created_count < len(plan.specs):
+        # Resume reports the whole selection, while provider counters remain
+        # scoped to the current attempt.
+        outcomes = dict.fromkeys(outcomes, 0)
+        reviews = dict.fromkeys(reviews, 0)
+        for spec in plan.specs:
+            receipt = _read_receipt(plan, spec)
+            if receipt is None:
+                raise _fail("object_storage_restore_receipt_conflict")
+            outcomes[receipt["restore_status"]] += 1
+            if receipt["review_reason"]:
+                reviews[receipt["review_reason"]] += 1
     return {
         "schema_version": RESULT_SCHEMA,
         "ok": completed,
@@ -1908,6 +2153,17 @@ def _result_document(plan: ObjectStorageRestorePlan, core: Mapping[str, Any], wr
            if writer.unbound_restores else {}),
         "provider_get_call_count": writer.provider_get_count,
         "status_counts": dict(writer.status_counts),
+        "selection_status_counts": outcomes,
+        "remote_review_counts": reviews,
+        "whole_byte_match_count": outcomes[STATUS_BYTES_RESTORED] + outcomes[STATUS_REMOTE_VERIFIED],
+        "all_selected_bytes_verified": (
+            completed and outcomes[STATUS_BYTES_RESTORED] + outcomes[STATUS_REMOTE_VERIFIED] == len(plan.specs)
+            and not any(plan.counts.get(key) for key in (
+                "remote_evidence_missing_count", "conflicting_definition_count", "selected_object_not_found_count",
+                "local_conflict_count", "already_present_count",
+            ))
+        ),
+        **({"verification_reads": writer.verifier.metrics()} if writer.verifier is not None else {}),
         "manifest_location_updates": writer.manifest_update_count,
         "generated_index_updated": writer.manifest_index_lifecycle.updated,
         "index_generation": writer.manifest_index_lifecycle.generation,
@@ -1938,7 +2194,9 @@ def _apply_with_store(
         _assert_disposal_available(plan)
         _require_manifest_index_authority(plan)
     payloads = _Payloads(plan)
-    writer = _Writer(plan, transport)
+    writer = _Writer(plan, transport, execution_sha256=exact_operation_execution_sha256(
+        plan.manifest, approval_authority=authority
+    ))
     verifier = _Verifier(plan)
     try:
         core = apply_exact_operation(
@@ -2009,8 +2267,8 @@ def _apply_concurrent(plan, authority, *, transport_factory, resume, progress_ho
     with TargetLeases(plan.archive_root, targets) as held:
         with exact_operation_writer_lock(plan.archive_root, timeout_seconds=30):
             _fresh_revalidated(plan)
-            _persist_control(plan)
             _require_manifest_index_authority(plan)
+            _persist_control(plan)
         checkpoints = ExecutionCheckpointStore(plan.archive_root, execution_sha256=execution,
             lease=held.leases[("execution", execution)])
         try:
@@ -2046,6 +2304,7 @@ def execute_object_storage_restore(
 ) -> dict[str, Any]:
     if not plan.approveable:
         raise _fail("object_storage_restore_no_writes")
+    plan.require_current_index_for_location_write()
     context = object_storage_restore_context(plan, reviewer_claim=reviewer_claim)
     collection = _target_collection(plan)
 

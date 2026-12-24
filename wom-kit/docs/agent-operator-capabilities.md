@@ -1,6 +1,6 @@
 # Agent Operator Capabilities Manifest
 
-In v0.4.81, review the source and any flagged sentences before publishing a zet. [Release scope](releases/v0.4.81.md).
+In v0.4.82, check earlier migration results and verify remote copies before local cleanup. [Release scope](releases/v0.4.82.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and writer-session coverage gate
 
@@ -221,7 +221,7 @@ field remain `history_not_audited`. Inventory, shared capability availability,
 and command help consume the same content-free history. Current availability
 continues to be parser-derived; history does not grant execution authority.
 
-For the current v0.4.81 candidate parser, the inventory snapshot is:
+For the current v0.4.82 candidate parser, the inventory snapshot is:
 
 ```text
 canonical executable command paths: 312

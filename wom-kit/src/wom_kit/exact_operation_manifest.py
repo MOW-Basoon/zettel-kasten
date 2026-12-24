@@ -2979,6 +2979,21 @@ def validate_exact_operation_resume_checkpoint_read_only(
     raises the fixed checkpoint-invalid error and can never become a candidate.
     """
 
+    return _read_exact_operation_resume_checkpoint_state(
+        archive_root, manifest, execution_sha256=execution_sha256,
+        approval_authority=approval_authority, heartbeat=heartbeat,
+    ) is not None
+
+
+def _read_exact_operation_resume_checkpoint_state(
+    archive_root: Path | str,
+    manifest: ExactOperationManifest,
+    *,
+    execution_sha256: str,
+    approval_authority: ExactOperationApprovalAuthority,
+    heartbeat: Callable[[], None] | None = None,
+) -> _CheckpointState | None:
+    """Return only the exact state checked by resume, without opening a writer."""
     if (
         type(manifest) is not ExactOperationManifest
         or type(approval_authority) is not ExactOperationApprovalAuthority
@@ -3002,7 +3017,7 @@ def validate_exact_operation_resume_checkpoint_read_only(
         heartbeat=callback,
     )
     if rows is None:
-        return False
+        return None
 
     class _ReadOnlyCheckpointRows:
         def load(
@@ -3035,7 +3050,7 @@ def validate_exact_operation_resume_checkpoint_read_only(
     )
     if not state.rows:
         raise _fail("exact_operation_checkpoint_invalid")
-    return True
+    return state
 
 
 def _append_checkpoint(

@@ -251,7 +251,9 @@ def protect_local_references(root, inventory, *, progress=None):
             else:
                 reason = "local_alternate_streams" if streams else None
         if reason:
-            held.append({**item, "reason": reason})
+            held.append({**item, "reason": reason,
+                         **({"remote_check_only": True} if reason in {
+                             "local_path_dependency", "local_alternate_streams"} else {})})
         elif item["state"].get("link_count", 1) != 1:
             held.append({**item, "reason": "migration_copy_has_multiple_file_links", "remote_check_only": True})
         elif tracked is None or path in tracked or any(p in tracked for p in path.parents) or nested == "git":
@@ -271,8 +273,6 @@ def _record_status(rows, size, old_ref, provider, mapped_key, store_ref):
         return "manifest_record_missing"
     if len(rows) != 1 or rows[0]["size_bytes"] != size:
         return "manifest_definition_conflict"
-    if rows[0].get("provenance", {}).get("source") != "prehashed_external_objet_ledger":
-        return "protected_provenance"
     if not mapped_key:
         return "remote_key_missing"
     locations = [loc for loc in rows[0]["locations"]
@@ -288,6 +288,11 @@ def _record_status(rows, size, old_ref, provider, mapped_key, store_ref):
                and loc.get("store_ref") == store_ref and loc.get("availability") == "wom_uploaded"]
     if len(current) > 1 or any(loc.get("remote_key") != mapped_key for loc in current):
         return "registered_key_conflict"
+    # Local retention never authenticates a key. Establish the entire mapping
+    # first so a draft cannot accidentally mask a conflict or a missing key.
+    provenance = rows[0].get("provenance")
+    if not isinstance(provenance, dict) or provenance.get("source") != "prehashed_external_objet_ledger":
+        return "protected_provenance"
     return None
 
 
@@ -338,8 +343,7 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
         sizes = {selected: sizes[selected]}
     wanted_sizes = set(sizes.values())
     retention = offload._draft_retention_evidence(root)
-    if retention.unreadable_draft_count or retention.unreadable_fidelity_receipt_count:
-        raise MigrationOffloadError("migration_retention_evidence_unreadable")
+    unreadable_retention = retention.unreadable_draft_count or retention.unreadable_fidelity_receipt_count
     matched, held, found = [], [], set()
     managed = {}
     for digest, size in sizes.items():
@@ -390,12 +394,18 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
             reason = "historical_key_conflict"
         elif key and (key_counts[key] != 1 or key in contested_keys):
             reason = "remote_key_shared_by_multiple_objects"
-        elif oid in retention.referenced or oid in retention.fidelity_sources:
-            reason = "protected_by_draft"
+        elif reason in (None, "protected_provenance"):
+            if unreadable_retention:
+                reason = "migration_retention_evidence_unreadable"
+            elif oid in retention.referenced or oid in retention.fidelity_sources:
+                reason = "protected_by_draft"
         if path == root / restore._logical_key(oid):
             reason = "archive_managed_path"
         item = {"path": str(path), "object_id": oid, "size": state["size"]}
-        if reason:
+        if reason in {"protected_provenance", "protected_by_draft", "migration_retention_evidence_unreadable"}:
+            held.append({**item, "state": state, "remote_key": key,
+                         "reason": reason, "remote_check_only": True})
+        elif reason:
             held.append({**item, "reason": reason})
         else:
             matched.append({**item, "state": state, "remote_key": key})
@@ -459,7 +469,16 @@ def _review_held_copy(root, source, candidate, related, inventory):
 def local_preview(inventory):
     held = inventory["held"]
     matches = [*inventory["matches"], *(item for item in held if item.get("remote_check_only"))]
+    unique = {item["object_id"]: item["size"] for item in matches}
     return {"schema": "wom-kit/migration-offload-local-preview/v1", "ok": True,
+            "remote_read_budget": {
+                "unique_object_count": len(unique), "maximum_full_read_bytes": sum(unique.values()),
+                "excludes_transient_retries": True,
+                "local_hold_count": len(matches) - len(inventory["matches"]),
+                "reuse_requires_current_validator_and_bound_proof": True,
+                "size_only_is_content_proof": False,
+                "full_read_reason": "no_authenticated_proof_or_current_version_not_confirmed",
+            },
             "state": "local_inventory_matched", "dry_run": True,
             "migration_folder": {"awaiting_remote_check_count": len(matches),
                                  "awaiting_remote_check_bytes": sum(item["size"] for item in matches),
@@ -540,7 +559,7 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
     outcomes = Counter()
     # An immutable observation within this review can cover multiple physical
     # names for the same object. Apply still verifies each copy before removal.
-    batch_reads = {} if inventory.get("batch_git_evidence") else None
+    batch_reads = {}
     verified_bytes = duplicate_count = duplicate_bytes = 0
     for index, item in enumerate(candidates, 1):
         heartbeat()
@@ -553,13 +572,12 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
             state = reason = error.code
         else:
             key = (item["remote_key"], item["object_id"], item["size"])
-            state = batch_reads.get(key) if batch_reads is not None else None
+            state = batch_reads.get(key)
             if state is None:
                 evidence = verifier.verify(key=item["remote_key"], object_id=item["object_id"], size=item["size"],
                                            heartbeat=heartbeat, require_current=bool(batch))
                 state = evidence["state"]
-                if batch_reads is not None:
-                    batch_reads[key] = state
+                batch_reads[key] = state
             else:
                 duplicate_count += 1
                 duplicate_bytes += item["size"]
@@ -572,7 +590,7 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
         elif state == "verified_match":
             verified.append(item)
         else:
-            held.append({**item, "reason": reason})
+            held.append({**item, "reason": reason, "remote_state": state})
     if progress:
         progress("migration-verification", "done checking remote files", len(candidates), len(candidates))
     if io_metrics is not None:
@@ -664,7 +682,15 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
                 cleanup._save_signed(root, directory + "/selection.json", document)
         held = checked["held"]
         next_actions = (["Preview --apply-migration with the selection SHA-256, the registered --store-ref and the same connection."]
-                        if selected else ["No local copies are eligible for cleanup. Keep the held copies in place."])
+                        if selected else ["No standalone migration removal is ready. Keep the held copies in place."])
+        if selection_digest and persist and any(
+            item["reason"] == "protected_provenance" and item.get("remote_state") == "verified_match"
+            for item in held
+        ):
+            next_actions.append(
+                "For formal captures with registered locations, preview --apply-migration "
+                "<selection_sha256> --include-managed --dry-run before approving any removal."
+            )
         return {"schema": schema, "ok": True, "state": "remote_review_complete",
                 "selection_sha256": selection_digest, "deletion_performed": False, "remote_io": metrics,
                 "migration_folder": {"verified_count": len(selected), "verified_bytes": sum(i["size"] for i in selected),
@@ -758,7 +784,7 @@ def _connect_verified_locations(root, selected, needed, directory, scope, review
             raise MigrationOffloadError("migration_adoption_incomplete")
 
 
-def cleanup_selection(root, args, factory, *, progress=None):
+def cleanup_selection(root, args, factory, *, progress=None, progress_hook=None):
     """Only durable, signed, byte-verified selections can enter the local writer."""
     from .exact_human_approval_windows import ExactHumanApprovalOperation
     from .exact_human_approval_workflow import _execute_exact_human_approved_write
@@ -785,6 +811,11 @@ def cleanup_selection(root, args, factory, *, progress=None):
             or scope["provider"] != args.provider_kind or scope["remote"] != remote
             or scope["credential_refs"] != [args.access_key_id_ref, args.secret_access_key_ref]):
         raise MigrationOffloadError("migration_selection_scope_changed")
+    if getattr(args, "include_managed", False):
+        from .captured_copy_offload import run
+        if external or record.get("parent_selection_sha256"):
+            raise MigrationOffloadError("migration_scope_invalid")
+        return run(root, args, record, factory, progress=progress, progress_hook=progress_hook)
     targets = inventory["matches"]
     evidence = inventory.get("single_copy_evidence")
     if (external != (bool(evidence) or batch) or bool(evidence) != bool(scope.get("single_copy_key_map")) or

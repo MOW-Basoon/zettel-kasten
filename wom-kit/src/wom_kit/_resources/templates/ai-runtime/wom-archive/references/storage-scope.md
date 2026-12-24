@@ -5,6 +5,8 @@
   or `--all-sessions` only when the user delegates the whole archive. Never treat
   `--local-bytes-only` or `--max-objects` as a session selector. Check the scope
   and excluded counts before applying the matching plan.
+- Interrupted formal adoption → preserve control, journal and receipts. Use `--formal-adoption --recovery-status --dry-run` with original manifest, reviewer and key map. Resume only as instructed. Confirm full bytes via `--verify-only`.
+- Migration verification includes protected copies. Keep draft, direct-link and stream holds. Preview `--apply-migration <selection> --include-managed` only for explicitly delegated pairs after staged cleanup. Restore recreates managed bytes only.
 - For a stopped partial upload that must not continue, inspect the original
   plan with `--abandon-started-upload --dry-run`, its exact resume identifiers
   and reviewer; then use the matching `--approve`. Keep existing effects and receipts. Start a fresh scoped plan afterwards; do not claim remote success
@@ -19,9 +21,7 @@
   `activity-cleanup`, rerun `--reconcile --dry-run` with
   `--rebind-access-key-id-ref` and `--rebind-secret-access-key-ref`, then the
   matching `--approve`. Completed items are not reprocessed; never put a key in chat, a file, or a command line.
-- Shared archive files (the objet manifest, policy, operational context,
-  ledgers) carry several activities' changes and belong to the archive, not
-  to one session. A session- or list-scoped Git backup leaves them out by
+- Shared archive files (the objet manifest, policy, operational context, ledgers) carry several activities' changes and belong to the archive, not to one session. A session- or list-scoped Git backup leaves them out by
   design. Back them up with one archive-wide `git-backup-plan --dry-run` only
   after the human agrees to include every activity's pending changes in that
   commit; never split a shared file by hand. Session-start Git attention

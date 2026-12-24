@@ -1,6 +1,6 @@
 {
   "schema": "wom-kit/package-resource-manifest/v0.1",
-  "version": "0.4.81",
+  "version": "0.4.82",
   "source_of_truth": "wom-kit source resource directories",
   "file_count": 180,
   "files": [
@@ -337,8 +337,8 @@
     {
       "source": "schemas/object-storage-restore-receipt-v0.1.schema.json",
       "packaged": "schemas/object-storage-restore-receipt-v0.1.schema.json",
-      "bytes": 3418,
-      "sha256": "5aac8b195e4a1102b577a46c17f4eb6678d86a7cc6577ee89a122ccb7310aed9"
+      "bytes": 3524,
+      "sha256": "6fa802282df762606fe086ec7a9ccc08835b3e3e3677225371fa4932a0727d25"
     },
     {
       "source": "schemas/object-storage-upload-receipt.schema.json",
@@ -823,8 +823,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/storage-scope.md",
       "packaged": "templates/ai-runtime/wom-archive/references/storage-scope.md",
-      "bytes": 12165,
-      "sha256": "14426630bd95b2eabd2009ffaad226fd386f824cb5a6ffd93499e2a4652704e8"
+      "bytes": 12648,
+      "sha256": "d2973113d15742a1c120771f3e3e6a200040fe77c9d053961c35b69c023b1560"
     },
     {
       "source": "templates/company/AGENTS.md",
@@ -1079,10 +1079,10 @@
       "sha256": "d619dc26af3216498c8392dfe838b0fe752d4bad9da998a58ca682d668fc510c"
     },
     {
-      "source": "docs/releases/v0.4.81.md",
-      "packaged": "release-notes/v0.4.81.md",
-      "bytes": 2631,
-      "sha256": "12d0e390f24034ee488f1b4d2ad53b4d8291b35286a81708f9bbb254e3eb50d8"
+      "source": "docs/releases/v0.4.82.md",
+      "packaged": "release-notes/v0.4.82.md",
+      "bytes": 3083,
+      "sha256": "cc67567bbff91a6ac28553448e6fb4da737fcf9c6460c5bdcdf9af91931ff66d"
     }
   ]
 }

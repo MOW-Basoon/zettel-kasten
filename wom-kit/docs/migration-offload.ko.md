@@ -44,6 +44,37 @@ $verified.managed_folder
 
 검증 결과에서 R2 내용이 일치한 사본 수(`remote_verified_count`)와 정리 승인에 포함할 수 있는 사본 수(`verified_count`)를 각각 확인한다. 한 파일이 R2와 일치해도 로컬 보호 여부가 불분명하면 전자는 1, 후자는 0이다. `selection_sha256`이 비어 있으면 현재 결과에서 정리할 사본이 없다.
 
+#### 정식 반입 자료 등록이 중단됐을 때
+
+1. 기존 프로젝트, 매핑 파일, 영수증, 승인 기록, 진행 기록을 보존한다. 기존 계획의 값과 같은 검토자 ID를 쓴다. 원래 키에 해시가 없으면 기존 매핑 파일도 지정한다. `--recovery-status`는 읽기 전용이다.
+2. 영수증과 완료 기록의 차이(`receipt_pending_journal_count`), 장부 반영 수(`projected_count`), 미확인 수(`unconfirmed_count`)를 본다. 미확인 항목을 원격 누락으로 단정하지 않는다. 재개 불가, 승인 불일치, 위치 충돌이면 그 자리에서 중단한다. 개별 영수증을 고치거나 새 일괄 승인을 만들지 않는다.
+3. `resume_supported`가 참일 때만 출력의 재개 명령에 원래 저장소와 연결 참조를 넣는다. 재개는 원본을 올리지 않는다. 저장소 위치와 크기를 재확인한 뒤 장부에 반영한다. 이후 동일한 ID 목록으로 `object-storage-restore --object-list <목록> --verify-only`를 미리 보고 승인한다. 전체 읽기 예상 상한, 이미 검증한 근거와 현재 버전의 일치 여부, 누락과 내용 불일치를 구분한다.
+
+```powershell
+$adoption = @('object-storage-adopt-existing', $archive, '--formal-adoption',
+  '--expected-manifest-sha256', $originalPlan, '--reviewed-by', 'person:operator',
+  '--key-map', 'D:\sample\keys.jsonl', '--format', 'json')
+& $wom @adoption --dry-run --recovery-status
+```
+
+#### 대기본 정리 후 관리본과 이관본 함께 검토하기
+
+위의 원격 내용 확인을 실행한 뒤 같은 연결과 현재 저장소를 사용한다. 이전에 발급한 선택에서 보호 자료를 검사하지 않았다면 먼저 새로 검증한다. 아래 보고서는 경로와 ID가 포함되므로 보관소와 이관 폴더 밖의 비공개 새 파일에만 저장한다. 대기본, 관리본, 이관본의 상태와 보류 이유, 복원에 필요한 관리본을 확인한다.
+
+```powershell
+$pair = @('object-storage-offload', $archive, '--store-ref', $current,
+  '--apply-migration', $verified.selection_sha256, '--include-managed', '--format', 'json')
+$plan = & $wom @pair @connection --dry-run --private-plan-output $privateReport | ConvertFrom-Json
+$plan
+# 복원 경로, 두 사본의 용량, 추가 읽기와 보류 사유를 검토한 뒤에만 실행한다.
+& $wom @pair @connection --approve --expected-manifest-sha256 $plan.plan_sha256 --reviewed-by person:operator --progress
+```
+
+- 정식 반입 기록과 출처 증거, 현재 등록된 키를 확인할 수 있는 자료만 대상이다. 대기본이 남았다면 먼저 `activity-cleanup --preserved-staged`로 따로 검토한다. 추가 스트림이 있는 파일은 원격 본문만으로 복원할 수 없다. 원본과 출처 표시를 그대로 보존한다.
+- 경로를 직접 참조하는 경우 원본을 유지한 채 해당 zet의 첨부 ID와 실제 본문을 대조한다. 검토용 수정안에서 파일 링크를 같은 `objet:sha256:<64자리>` 연결로 바꾸고 출처와 첨부를 다시 확인한다. 초안은 정상 검토와 발행을 마칠 때까지 유지한다. 필수 출처나 마운트가 그 경로를 계속 요구하면 보류한다. 바뀐 자료는 다시 검증한다.
+- 승인 시 파일마다 원격 전체를 다시 읽어 대조한다. 처리 도중 멈추면 남은 사본, 선택, 완료 기록을 보존한다. 사라진 경로만으로 완료 처리하지 않는다. 이관 폴더를 자동 복원하지 않으므로 외부 경로가 필요하면 진행하지 않는다.
+- 관리본이 없는 상태에서도 기존 zet을 읽고 편집한다. 편집 뒤 생성된 색인이 낡았다면 `archive index <root>`로 갱신한다. 비공개로 열려면 `object-storage-open --object-id`를 쓴다. 브라우저가 내려받은 파일과 캐시는 사용자 브라우저 설정에 따르며 WOM에서 자동 삭제를 보장하지 않는다. `object-storage-restore --only`로 관리본을 먼저 복원한 뒤 대기본 복원을 검토한다. 관리본을 다시 비울 때는 `object-storage-offload --only`로 새로 검토하고 승인한다.
+
 #### 전체 장부에서 안전한 사본만 함께 고르기
 
 v0.4.74에서는 프로젝트 위쪽에 빈 `.git` 폴더가 있어도 아래 명령 한 번으로 현재 Git 작업트리와 폴더 연결을 조사한다. WOM은 이 근거를 장부의 여러 파일에 함께 적용한다. 같은 내용이 서로 다른 두 파일에 있으면 각각 물리적 사본 한 개로 센다. 과거 Git 설정을 보증하거나 PC 파일 경로를 하나씩 지정할 필요가 없다.

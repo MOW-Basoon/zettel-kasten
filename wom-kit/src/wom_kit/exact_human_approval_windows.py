@@ -541,11 +541,14 @@ def exact_human_approval_warning_codes(
     digest = hashlib.sha256(raw).hexdigest()
     # v0.4.34 (letter 165 [B]): the fixed codes a session grant must never
     # cover stay literal next to the digest, so the broker can refuse the
-    # grant; a clean plan keeps its single digest code.
-    literal = sorted(code for code in normalized if code in _GRANT_BLOCKING_WARNING_CODES)
+    # grant. The paired offload code selects the primary dialog's scope
+    # without exposing any warning prose or local path.
+    literal = sorted(code for code in normalized
+                     if code in _GRANT_BLOCKING_WARNING_CODES or code == _PAIRED_OFFLOAD_WARNING)
     return (*literal, "warning_set_" + digest[:52])
 
 
+_PAIRED_OFFLOAD_WARNING = "reviewed_migration_and_managed_copies_removed"
 _GRANT_BLOCKING_WARNING_CODES = frozenset({
     "legacy_identifier_in_new_record",
     "legacy_identifier_in_migrated_record",
@@ -1976,6 +1979,23 @@ class _CtypesTaskDialogNative:
         return self.show(**kwargs, _collection_session=session)
 
 
+def _dialog_action_copy(context: ExactHumanApprovalContext) -> tuple[str, str, str]:
+    operation = context.operation
+    if operation is ExactHumanApprovalOperation.work_session:
+        return _work_session_action_copy(context.warning_codes)
+    if (operation is ExactHumanApprovalOperation.object_storage_bytes_offload
+            and _PAIRED_OFFLOAD_WARNING in context.warning_codes):
+        return (
+            "외부 이관 폴더의 사본과 WOM 관리본을 함께 지울까요?",
+            "오브제마다 이관 사본 1개와 WOM 관리본 1개, 최대 2개를 지웁니다. "
+            "원격 사본 전체를 다시 내려받아 두 로컬 사본과 내용이 일치할 때만 지웁니다. "
+            "원격 사본은 그대로 남습니다. 나중에 WOM 관리본은 복원할 수 있습니다. "
+            "복원해도 외부 이관 폴더와 그 안의 사본은 다시 만들어지지 않습니다.",
+            "이관 사본과 관리본 지우기",
+        )
+    return _OPERATION_QUESTIONS[operation], _OPERATION_SUMMARIES[operation], _OPERATION_APPROVE_BUTTONS[operation]
+
+
 def _dialog_content(
     context: ExactHumanApprovalContext,
     *,
@@ -2035,11 +2055,7 @@ def _dialog_content(
         target_preview = "확인할 대상\n" + "\n".join(preview_lines) + "\n\n"
     if target_collection is not None:
         target_preview = target_collection.native_main_text() + "\n\n"
-    summary = (
-        _work_session_action_copy(context.warning_codes)[1]
-        if context.operation is ExactHumanApprovalOperation.work_session
-        else _OPERATION_SUMMARIES[context.operation]
-    )
+    summary = _dialog_action_copy(context)[1]
     return (
         "WOM이 대상, 현재 상태, 적용할 변경을 자동으로 검증했습니다.\n\n"
         f"{summary}\n\n"
@@ -2098,16 +2114,8 @@ def _request_exact_human_approval_core(
         # verified above; they receive the count-first content in one dialog
         # and their button decides, as before paging existed.
         session = None
-    session_copy = (
-        _work_session_action_copy(context.warning_codes)
-        if context.operation is ExactHumanApprovalOperation.work_session
-        else None
-    )
-    instruction = (
-        (session_copy[0] if session_copy is not None else _OPERATION_QUESTIONS[context.operation])
-        if intent is ExactHumanApprovalIntent.live_write
-        else SYNTHETIC_MAIN_INSTRUCTION
-    )
+    question, _, approve_text = _dialog_action_copy(context)
+    instruction = question if intent is ExactHumanApprovalIntent.live_write else SYNTHETIC_MAIN_INSTRUCTION
     try:
         dialog_kwargs = dict(
             title=TASK_DIALOG_TITLE,
@@ -2117,10 +2125,7 @@ def _request_exact_human_approval_core(
             expanded_control_text=ADVANCED_DETAILS_EXPANDED_TEXT,
             collapsed_control_text=ADVANCED_DETAILS_COLLAPSED_TEXT,
             footer=SAFE_CANCEL_FOOTER,
-            approve_button_text=(
-                session_copy[2] if session_copy is not None
-                else _OPERATION_APPROVE_BUTTONS[context.operation]
-            ),
+            approve_button_text=approve_text,
         )
         if session is None:
             button, checked = selected.show(**dialog_kwargs)

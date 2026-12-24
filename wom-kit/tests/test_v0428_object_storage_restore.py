@@ -570,7 +570,8 @@ class RestorePlanTests(unittest.TestCase):
             self.assertEqual(kinds["sha256:" + preserved_digest], restore.REMOTE_SOURCE_PRESERVED)
             # verify-only covers every remote-verified object, present or not
             verify = restore.plan_object_storage_restore(root, provider_kind=PROVIDER, store_ref=STORE, mode=restore.MODE_VERIFY_ONLY, scope=ObjectScope("all_sessions"))
-            self.assertEqual(verify.public_document()["verify_target_count"], 5)
+            # Conflicting local bytes block restoration, never a read-only remote check.
+            self.assertEqual(verify.public_document()["verify_target_count"], 6)
             self.assertEqual(verify.public_document()["manifest_rewrite_planned_count"], 0)
             # --only and --max-objects
             only = restore.plan_object_storage_restore(root, provider_kind=PROVIDER, store_ref=STORE, only=hashlib.sha256(missing).hexdigest())

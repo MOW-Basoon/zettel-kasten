@@ -168937,7 +168937,9 @@ def staged_cleanup_check(
                 "source_entry_readable": True,
             }
         )
-    _progress("verify", f"done; checked {len(files)} staged file reports")
+    # Finishing the first count does not finish the inspection. Reset
+    # heartbeat counts before re-reading the tree and every evidence file.
+    _progress("verify", "rechecking_staged_tree")
 
     # A cleanup verdict is authority-bound to one complete staging tree and to
     # every source/evidence file used above. Any drift during the inspection
@@ -168953,11 +168955,37 @@ def staged_cleanup_check(
         or final_staged_tree_snapshot != initial_staged_tree_snapshot
     ):
         blockers.append("staged_tree_changed_during_inspection")
-    if any(
-        not _staged_cleanup_authority_unchanged(root, authority)
-        for authority in dict.fromkeys(evidence_authorities)
-    ):
-        blockers.append("staged_evidence_changed_during_inspection")
+    authorities = dict.fromkeys(evidence_authorities)
+    _progress("verify", "rechecking_staged_evidence", 0, len(authorities))
+    for position, authority in enumerate(authorities, 1):
+        if not _staged_cleanup_authority_unchanged(root, authority):
+            blockers.append("staged_evidence_changed_during_inspection")
+            break
+        if _progress_step(position, len(authorities)):
+            _progress("verify", "rechecking_staged_evidence", position, len(authorities))
+
+    # The stored body proves nothing about named NTFS streams. Keep a
+    # separate hold for the local copy, including after a remote-only proof.
+    if os.name == "nt" and not blockers:
+        from .cleanup_stream_guard import NAMED, ZONE, stream_hold_reason
+
+        _progress("verify", "checking_staged_streams", 0, len(files))
+        for position, (row, entry) in enumerate(zip(files, entries, strict=True), 1):
+            if row["status"] in {"preserved", "unreadable"}:
+                stream_hold = stream_hold_reason(staged_root / row["path"])
+                if row["status"] == "unreadable":
+                    # A lock may deny the body read but still permit an
+                    # attributes-only probe. Keep the unsafe status in place.
+                    if stream_hold in (ZONE, NAMED):
+                        entry["reason_code"] = stream_hold
+                elif stream_hold:
+                    counts["preserved"] -= 1
+                    counts["deferred"] += 1
+                    row["status"] = entry["status"] = "deferred"
+                    entry["reason_code"] = stream_hold
+            if _progress_step(position, len(files)):
+                _progress("verify", "checking_staged_streams", position, len(files))
+    _progress("verify", "done")
 
     if not files:
         warnings.append("staged_folder_empty")
@@ -169005,6 +169033,7 @@ def staged_cleanup_check(
         "summary": counts,
         "next_safe_actions": [
             "When state is not_safe_to_cleanup, do not delete or move the staged folder.",
+            "Keep Windows source markings and any other named data streams with the local copy. A body digest covers only the unnamed stream.",
             "For missing or incomplete paired-capture evidence, preserve the archive and obtain one completed v0.4.10 source-intake-batch execution for the unchanged reviewed request; never edit manifests or receipts manually.",
             "Run archive objet-capture-batch <archive-root> --source-intake-execution-sha256 <completed-intake-execution-sha256> --dry-run --format json; review it, then use a new separate capture approval bound to that fresh plan digest.",
             "For missing or invalid ordinary capture receipts, run archive objet-capture <archive-root> --selection <retained-selection.json> --dry-run --format json, review it, then use a separate approval so replay can mint fresh evidence.",

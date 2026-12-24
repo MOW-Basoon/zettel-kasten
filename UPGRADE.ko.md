@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.82 중단된 이관 이어 가기와 사본별 정리
+
+확인 영수증과 진행 기록을 그대로 두세요. [출시 안내](wom-kit/docs/releases/v0.4.82.md)의 읽기 전용 대조부터 시작하세요.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0482-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.82/wom_kit-0.4.82-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.81 발행 전에 출처와 요약 대조하기
 
 zet을 다시 미리 보세요. 확인이 필요한 문장이 표시되면 해당 부분을 원문과 대조하세요. [출시 안내](wom-kit/docs/releases/v0.4.81.md)에서 확인 방법을 살펴보세요.

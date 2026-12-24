@@ -43,6 +43,7 @@ from .exact_operation_manifest import (
     ExactOperationManifestError,
     ExactOperationProgress,
     FileExactOperationCheckpointStore,
+    _read_plain_file,
     apply_exact_operation,
     exact_operation_execution_sha256,
     exact_operation_writer_lock,
@@ -83,9 +84,11 @@ class ObjectStorageAdoptionError(RuntimeError):
         "object_storage_adoption_approval_required",
         "object_storage_adoption_remote_unavailable",
         "object_storage_adoption_remote_mismatch",
+        "object_storage_adoption_remote_missing",
         "object_storage_adoption_receipt_conflict",
         "object_storage_adoption_control_invalid",
         "object_storage_adoption_resume_invalid",
+        "object_storage_adoption_original_key_map_required",
         "object_storage_adoption_setup_evidence_missing",
         "object_storage_adoption_setup_evidence_mismatch",
         "archive_index_rebuild_required",
@@ -876,6 +879,8 @@ def _head_verify(
     )
     if result.state == "unavailable":
         raise _fail("object_storage_adoption_remote_unavailable")
+    if result.state == "absent":
+        raise _fail("object_storage_adoption_remote_missing")
     if result.state != "verified_match":
         raise _fail("object_storage_adoption_remote_mismatch")
 
@@ -931,19 +936,19 @@ def _read_receipt(
     plan: ObjectStorageFormalAdoptionPlan, spec: FormalAdoptionSpec
 ) -> dict[str, Any] | None:
     path = _receipt_path(plan, spec)
-    if not path.exists():
-        return None
     try:
-        raw = path.read_bytes()
-        if len(raw) > 64 * 1024:
-            raise ValueError("large")
+        if archive_services.objet_capture_path_chain_blockers(plan.archive_root, spec.receipt_relative):
+            raise ValueError("unsafe")
+        if not path.exists():
+            return None
+        raw = _read_plain_file(path, max_bytes=64 * 1024, heartbeat=lambda: None)
         document = preservation._strict_json(raw)
         verified_at = document.get("verified_at")
         datetime.fromisoformat(str(verified_at).replace("Z", "+00:00"))
     except Exception:
         raise _fail("object_storage_adoption_receipt_conflict") from None
     expected = _receipt_document(plan, spec, verified_at=str(verified_at))
-    if document != expected:
+    if _canonical(document) != _canonical(expected):
         raise _fail("object_storage_adoption_receipt_conflict")
     return document
 
@@ -1037,9 +1042,11 @@ def _batch_state(plan: ObjectStorageFormalAdoptionPlan) -> bytes | None:
         spec = by_id.get(object_id)
         if spec is None:
             continue
+        locations = _locations(row)
+        _require_publishable_location(locations, plan, spec)
         seen[object_id] += 1
         matched[object_id] += sum(
-            1 for location in _locations(row) if _location_owned_by_spec(location, plan, spec)
+            1 for location in locations if _location_owned_by_spec(location, plan, spec)
         )
     if any(value != 1 for value in seen.values()) or any(value > 1 for value in matched.values()):
         raise _fail("object_storage_adoption_plan_changed")
@@ -1732,15 +1739,16 @@ def _persist_control(plan: ObjectStorageFormalAdoptionPlan) -> str:
 
 
 def load_object_storage_formal_adoption_plan(
-    archive_root: Path | str, *, manifest_sha256: str
+    archive_root: Path | str, *, manifest_sha256: str, key_map_path: Path | None = None
 ) -> ObjectStorageFormalAdoptionPlan:
     try:
         root = archive_services.require_existing_archive_root(archive_root)
         archive_id = archive_services.read_archive_id(root)
-        path = archive_services.archive_internal_path(root, _control_relative(manifest_sha256))
-        raw = path.read_bytes()
-        if len(raw) > 64 * 1024 * 1024:
-            raise ValueError("large")
+        relative = _control_relative(manifest_sha256)
+        if archive_services.objet_capture_path_chain_blockers(root, relative):
+            raise ValueError("unsafe")
+        path = archive_services.archive_internal_path(root, relative)
+        raw = _read_plain_file(path, max_bytes=64 * 1024 * 1024, heartbeat=lambda: None)
         document = preservation._strict_json(raw)
     except Exception:
         raise _fail("object_storage_adoption_control_invalid") from None
@@ -1780,6 +1788,20 @@ def load_object_storage_formal_adoption_plan(
         provider_kind=provider,
         store_ref=store,
     )
+    original_map = None
+    if key_map_path is not None:
+        # Older archives may use literal keys. Require the original file,
+        # its approved digest and a unique object-to-key match in that case.
+        digest = _plain_file_sha256(
+            key_map_path, max_bytes=_MAX_KEY_MAP_BYTES, code="object_storage_adoption_key_map_invalid"
+        )
+        mapped = archive_services.read_object_storage_key_map(
+            key_map_path, max_entries=archive_services.OBJECT_STORAGE_KEY_MAP_MAX_ENTRIES,
+        )
+        original_map = mapped.get("map") or {}
+        if (digest != key_map_sha or mapped.get("blockers")
+                or len(set(original_map.values())) != len(original_map)):
+            raise _fail("object_storage_adoption_key_map_invalid")
     specs: list[FormalAdoptionSpec] = []
     for raw_spec in raw_specs:
         try:
@@ -1794,9 +1816,6 @@ def load_object_storage_formal_adoption_plan(
         if (
             type(remote_key) is not str
             or not archive_services.safe_object_storage_remote_key(remote_key)
-            or not archive_services.object_storage_map_key_binds_digest_segment(
-                remote_key, object_id.removeprefix("sha256:")
-            )
             or type(size) is not int
             or {row.get("size_bytes") for row in group} != {size}
             or classification
@@ -1807,6 +1826,12 @@ def load_object_storage_formal_adoption_plan(
             }
         ):
             raise _fail("object_storage_adoption_control_invalid")
+        digest = object_id.removeprefix("sha256:")
+        if original_map is not None:
+            if original_map.get(digest) != remote_key:
+                raise _fail("object_storage_adoption_key_map_invalid")
+        elif not archive_services.object_storage_map_key_binds_digest_segment(remote_key, digest):
+            raise _fail("object_storage_adoption_original_key_map_required")
         source_token = _source_token(
             object_id=object_id,
             rows=group,
@@ -2007,6 +2032,8 @@ def _apply_core(
         )
         try:
             transport = transport_factory()
+        except ObjectStorageAdoptionError:
+            raise
         except Exception:
             raise _fail("object_storage_adoption_remote_unavailable") from None
         if transport is None:
@@ -2080,6 +2107,8 @@ def resume_object_storage_formal_adoption(
                 raise _fail("object_storage_adoption_resume_invalid")
             try:
                 transport = transport_factory()
+            except ObjectStorageAdoptionError:
+                raise
             except Exception:
                 raise _fail("object_storage_adoption_remote_unavailable") from None
             return _apply_with_store(
