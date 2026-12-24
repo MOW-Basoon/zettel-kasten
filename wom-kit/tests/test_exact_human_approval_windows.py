@@ -189,6 +189,45 @@ class ExactHumanApprovalWindowsTests(unittest.TestCase):
                 for machine_value in (SHA_A, SHA_B, SHA_C, "machine_verified"):
                     self.assertNotIn(machine_value, primary)
 
+    def test_offload_question_declares_both_copies_only_for_paired_approval(self) -> None:
+        from types import SimpleNamespace
+        from wom_kit import object_storage_offload as offload
+
+        archive_id = "archive:personal:fake-life"
+        for pair in (None, {"selection": SHA_B, "proof": SHA_C}):
+            with self.subTest(paired=bool(pair)):
+                spec = offload.OffloadSpec(
+                    object_id=SHA_A, size_bytes=7, remote_key="private-marker",
+                    remote_source_kind="wom_uploaded", local_relative="objects/private-marker",
+                    receipt_relative="receipts/private-marker.json", receipt_token=b"receipt",
+                    source_token=offload._pair_token(b"source", pair, []),
+                    target_identity_sha256=SHA_B, pair=pair,
+                )
+                scope = offload.ObjectScope("object_list", (SHA_A,))
+                plan = SimpleNamespace(
+                    archive_id=archive_id, specs=(spec,), approveable=True,
+                    manifest=offload._manifest_for_specs(archive_id, (spec,), scope=scope, concurrent=True),
+                )
+                context = offload.object_storage_offload_context(plan, reviewer_claim="person:operator")
+                native = _FakeNative((2, False))
+                request_exact_human_approval(
+                    context, intent=ExactHumanApprovalIntent.live_write, native=native,
+                    target_collection=offload._target_collection(plan),
+                    observe_target_binding=lambda: context.target_binding_sha256,
+                )
+                self.assertEqual(len(native.calls), 1)
+                call = native.calls[0]
+                self.assertNotIn("private-marker", str(call))
+                if pair:
+                    self.assertIn("외부 이관 폴더의 사본과 WOM 관리본", call["main_instruction"])
+                    self.assertIn("이관 사본과 관리본", call["approve_button_text"])
+                    for phrase in ("대상 1개", "오브제마다", "최대 2개", "원격 사본 전체",
+                                   "WOM 관리본은 복원", "외부 이관 폴더와 그 안의 사본은 다시 만들어지지"):
+                        self.assertIn(phrase, call["content"])
+                else:
+                    self.assertNotIn("이관", str(call))
+                    self.assertEqual("로컬 바이트 비우기", call["approve_button_text"])
+
     def test_batch_dialogs_state_the_full_multiple_item_scope(self) -> None:
         cases = (
             (

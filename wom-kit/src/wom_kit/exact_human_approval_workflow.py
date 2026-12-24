@@ -264,6 +264,7 @@ def _content_free_cause_code(cause: BaseException | None) -> str | None:
             # v0.4.22 while the mint / finalize writers kept theirs.
             "ObjectStorageUploadError",
             "ObjectStoragePreservationError",
+            "ObjectStorageAdoptionError",
             "ObjectStorageRestoreError",
             "ExactOperationManifestError",
             # v0.4.54: the feedback deletion writer uses the same fixed codes.

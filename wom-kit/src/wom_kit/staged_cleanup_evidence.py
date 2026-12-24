@@ -145,7 +145,73 @@ class _Dependencies:
         return None
 
 
-class EvidenceIndex:
+class CaptureEvidence:
+    """Shared validation for the original intake and the exact capture row."""
+
+    def __init__(self, root, rows):
+        self.root = root
+        self._rows = rows
+        self._receipts = defaultdict(list)
+        self._sources = {}
+        _, _, _, complete, authorities = services._staged_cleanup_outer_receipt_links(
+            root, archive_id=services.read_archive_id(root), on_valid_item=self._capture,
+        )
+        if not complete:
+            raise ValueError("staged_capture_receipts_unavailable")
+        self._paths = {path.name: path for path, _, _, _ in authorities}
+        self._authority = {path.name: (identity, digest) for path, _, identity, digest in authorities
+                           if _file(path) == identity}
+
+    def proof(self, oid):
+        names = self._receipts[oid]
+        if len(names) != 1 or names[0] not in self._authority:
+            return None
+        source = self._rows[oid]["provenance"]
+        intake = self._source_plan(source)
+        if (not intake or _file(self._paths[names[0]]) != self._authority[names[0]][0]
+                or _file(self.root / source["source_intake_receipt_path"]) != intake[1]):
+            return None
+        return activity.digest([names[0], self._authority[names[0]], intake])
+
+    def _capture(self, filename, document, item):
+        # Only the receipt that actually appended this row proves the
+        # original path. A later replay of a different copy is insufficient.
+        row = self._rows.get(item["object_id"])
+        if row is None or item["action"] not in ("captured", "repair_appended"):
+            return
+        provenance = row["provenance"]
+        if (document["captured_at"] == provenance.get("captured_at")
+                and document["reviewed_by"] == provenance.get("captured_by")
+                and document["selection_manifest_id"] == provenance.get("selection_manifest_id")
+                and document["selection_manifest_sha256"] == provenance.get("selection_manifest_sha256")
+                and item.get("source_staged_path") == provenance.get("source_staged_path")
+                and item.get("source_intake_plan_sha256") == provenance.get("source_intake_plan_sha256")
+                and item["size_bytes"] == row["size_bytes"] and item["mime"] == row["mime"]):
+            self._receipts[item["object_id"]].append(filename)
+
+    def _source_plan(self, provenance):
+        name = provenance["source_intake_receipt_path"]
+        relative = services.normalize_archive_relative_path(name)
+        if (not relative.startswith(_SOURCES + "/") or relative != name
+                or services.objet_capture_path_chain_blockers(self.root, relative)):
+            return None
+        if name not in self._sources:
+            path = self.root / relative
+            before = _file(path)
+            if before[2] > activity.MAX_CONTROL_BYTES:
+                return None
+            doc = services._staged_cleanup_strict_json_object(path.read_bytes())
+            if not doc or _file(path) != before:
+                return None
+            blockers = []
+            services.prepare_source_intake_plan_for_draft(doc, blockers)
+            if blockers:
+                return None
+            self._sources[name] = (services.sha256_json_value(doc), before)
+        plan = self._sources[name]
+        return plan if plan[0] == provenance.get("source_intake_plan_sha256") else None
+
+class EvidenceIndex(CaptureEvidence):
     """One scan per command. A change or loss of monitoring is sticky."""
 
     def __init__(self, root: Path, folder: Path, *, resumed_operations=(), reconciliation=None):
@@ -275,13 +341,7 @@ class EvidenceIndex:
             if path.is_relative_to(self.folder):
                 self._dependencies.held[path.relative_to(self.root)] = "staged_migration_dependency"
         self._blocked = "staged_capture_receipts_unavailable"
-        _, _, _, complete, authorities = services._staged_cleanup_outer_receipt_links(
-            self.root, archive_id=archive_id, on_valid_item=self._capture,
-        )
-        if not complete:
-            return
-        self._authority = {path.name: (identity, digest) for path, _, identity, digest in authorities
-                           if _file(path) == identity}
+        super().__init__(self.root, self._rows)
         self._blocked = "staged_links_unavailable"
         self._notes()
         self._blocked = "staged_operation_evidence_unavailable"
@@ -294,44 +354,6 @@ class EvidenceIndex:
             self._blocked = "staged_unfinished_operation"
             return
         self._blocked = None
-
-    def _capture(self, filename, document, item):
-        # Only the receipt that actually appended this row proves the
-        # original path. A later replay of a different copy is insufficient.
-        row = self._rows.get(item["object_id"])
-        if row is None or item["action"] not in ("captured", "repair_appended"):
-            return
-        provenance = row["provenance"]
-        if (document["captured_at"] == provenance.get("captured_at")
-                and document["reviewed_by"] == provenance.get("captured_by")
-                and document["selection_manifest_id"] == provenance.get("selection_manifest_id")
-                and document["selection_manifest_sha256"] == provenance.get("selection_manifest_sha256")
-                and item.get("source_staged_path") == provenance.get("source_staged_path")
-                and item.get("source_intake_plan_sha256") == provenance.get("source_intake_plan_sha256")
-                and item["size_bytes"] == row["size_bytes"] and item["mime"] == row["mime"]):
-            self._receipts[item["object_id"]].append(filename)
-
-    def _source_plan(self, provenance):
-        name = provenance["source_intake_receipt_path"]
-        relative = services.normalize_archive_relative_path(name)
-        if (not relative.startswith(_SOURCES + "/") or relative != name
-                or services.objet_capture_path_chain_blockers(self.root, relative)):
-            return None
-        if name not in self._sources:
-            path = self.root / relative
-            before = _file(path)
-            if before[2] > activity.MAX_CONTROL_BYTES:
-                return None
-            doc = services._staged_cleanup_strict_json_object(path.read_bytes())
-            if not doc or _file(path) != before:
-                return None
-            blockers = []
-            services.prepare_source_intake_plan_for_draft(doc, blockers)
-            if blockers:
-                return None
-            self._sources[name] = (services.sha256_json_value(doc), before)
-        plan = self._sources[name]
-        return plan if plan[0] == provenance.get("source_intake_plan_sha256") else None
 
     def _notes(self):
         for directory in ("zettels", "inbox"):

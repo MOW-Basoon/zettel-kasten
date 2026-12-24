@@ -156,7 +156,8 @@ class MigrationOffloadTests(unittest.TestCase):
         code, result = self.run_command("--dry-run")
         self.assertEqual(code, 0, result)
         self.assertEqual(result["migration_folder"]["held_reasons"], {"local_path_dependency": 1})
-        self.assertEqual(result["migration_folder"]["awaiting_remote_check_count"], 1)
+        self.assertEqual(result["migration_folder"]["awaiting_remote_check_count"], 2)
+        self.assertEqual(result["remote_read_budget"]["local_hold_count"], 1)
 
     def verification_transport(self, *, declared_matches=False):
         class Storage:

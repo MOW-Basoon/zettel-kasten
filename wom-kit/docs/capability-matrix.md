@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Check the source again and flag specific differences in the summary before publishing a zet.
-Version: v0.4.81 implementation and release scope
+Reconcile interrupted migrations and check each copy before removing local files.
+Version: v0.4.82 implementation and release scope
 
-Status: v0.4.81 candidate — Review source evidence and summary differences before publishing. [Release scope](releases/v0.4.81.md).
+Status: v0.4.82 candidate — Resume interrupted migrations and protect local copies. [Release scope](releases/v0.4.82.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04

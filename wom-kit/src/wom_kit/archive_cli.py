@@ -1473,7 +1473,9 @@ def _make_stage_progress_callback(
     def progress(stage: str, message: str, current: int | None, total: int | None) -> None:
         now = time.monotonic()
         elapsed = max(0.0, now - started)
-        if message == "start" or message.startswith("start ") or stage not in stage_started:
+        if (message == "start" or message.startswith("start ") or stage not in stage_started
+                or (stage == "verify" and current == 0 and not message.startswith("heartbeat")
+                    and label in {"activity-cleanup", "staged-cleanup-check"})):
             stage_started[stage] = now
         stage_elapsed = max(0.0, now - stage_started.get(stage, now))
         unit = progress_stage_unit(stage)
@@ -1483,6 +1485,11 @@ def _make_stage_progress_callback(
             if stage_elapsed > 0:
                 rate_per_second = current / stage_elapsed
             eta_text = "0.0s"
+            if (label in {"activity-cleanup", "staged-cleanup-check"}
+                    and stage in {"verify", "staged-evidence", "staged-migration-copies",
+                                  "source-hash", "store-hash", "activity-cleanup-hash", "activity-cleanup-items"}
+                    and current >= total and not message.startswith("done")):
+                eta_text = "finalizing"
             if current < total:
                 if current < 10 or stage_elapsed < 30.0:
                     eta_text = "warming_up"
@@ -1549,6 +1556,13 @@ def _make_stage_progress_callback(
     setattr(progress, "log_path", log_path)
     setattr(progress, "_exclusive_log_handle", log_handle)
     return progress
+
+
+_STAGED_VERIFY_PHASES = {
+    "rechecking_staged_tree": "대기 폴더 변경 여부 재확인",
+    "rechecking_staged_evidence": "파일과 보존 근거 변경 여부 재확인",
+    "checking_staged_streams": "Windows 보조 정보 확인",
+}
 
 
 class CommandProgressReporter:
@@ -1647,6 +1661,9 @@ class CommandProgressReporter:
         if stage_annotation:
             safe_message = f"{safe_message} {stage_annotation}"
         phase = self._content_free_phase(stage, message)
+        if stage == "verify" and message in _STAGED_VERIFY_PHASES:
+            phase = message
+            safe_message = f"progress phase={phase} {_STAGED_VERIFY_PHASES[phase]} {stage_annotation}".rstrip()
         forward = True
         with self._state_lock:
             stage_changed = stage != self._current_stage
@@ -1670,7 +1687,7 @@ class CommandProgressReporter:
                     self._current_phase = "receipt_checks" if stage == "mint-receipts" else None
                 self._current = current
                 self._total = total
-            elif message == "start" or message == "done" or safe_message.startswith("done "):
+            elif message in {"start", "done", "rechecking_staged_tree"} or safe_message.startswith("done "):
                 self._current = None
                 self._total = None
             if phase is not None:
@@ -1855,6 +1872,8 @@ class CommandProgressReporter:
             message = "heartbeat"
             if phase:
                 message += f" phase={phase}"
+                if phase in _STAGED_VERIFY_PHASES:
+                    message += f" {_STAGED_VERIFY_PHASES[phase]}"
             if edge_source_summary:
                 message += f" {edge_source_summary}"
             if local_profile_summary:
@@ -18863,6 +18882,8 @@ def _command_object_storage_formal_adoption(args: argparse.Namespace) -> int:
         return _object_storage_preservation_cli_error(
             args, "object_storage_adoption_plan_invalid"
         )
+    from . import adoption_recovery
+
     reviewer = str(getattr(args, "reviewed_by", None) or "").strip()
     expected_manifest_sha256 = str(
         getattr(args, "expected_manifest_sha256", None) or ""
@@ -18873,16 +18894,21 @@ def _command_object_storage_formal_adoption(args: argparse.Namespace) -> int:
     resume_execution_sha256 = str(
         getattr(args, "resume_execution_sha256", None) or ""
     ).strip().lower()
-    resume_requested = bool(resume_approval_id or resume_execution_sha256)
-    if resume_requested and not (resume_approval_id and resume_execution_sha256):
+    manual = bool(resume_approval_id or resume_execution_sha256)
+    automatic = bool(getattr(args, "resume", False))
+    status = bool(getattr(args, "recovery_status", False))
+    resume_requested = manual or automatic
+    if (manual and not (resume_approval_id and resume_execution_sha256)) or (
+        sum((manual, automatic, status)) > 1 or (status and not args.dry_run)
+    ):
         return _object_storage_preservation_cli_error(
             args, "object_storage_adoption_resume_invalid"
         )
-    if resume_requested and (
-        not args.approve
+    if (resume_requested or status) and (
+        (resume_requested and not args.approve)
         or getattr(args, "only", None)
         or getattr(args, "max_objects", None) is not None
-        or getattr(args, "key_map", None)
+        or (manual and getattr(args, "key_map", None))
         or getattr(args, "conflict_judgment_file", None)
     ):
         return _object_storage_preservation_cli_error(
@@ -18903,11 +18929,11 @@ def _command_object_storage_formal_adoption(args: argparse.Namespace) -> int:
         )
         != archive_services.OBJECT_STORAGE_UPLOAD_KEY_STRATEGY_PREFIX
     )
-    if incompatible or (not resume_requested and not getattr(args, "key_map", None)):
+    if incompatible or (not resume_requested and not status and not getattr(args, "key_map", None)):
         return _object_storage_preservation_cli_error(
             args, "object_storage_adoption_plan_invalid"
         )
-    if args.approve and (
+    if (args.approve or status) and (
         not reviewer
         or re.fullmatch(r"sha256:[0-9a-f]{64}", expected_manifest_sha256) is None
     ):
@@ -18915,11 +18941,39 @@ def _command_object_storage_formal_adoption(args: argparse.Namespace) -> int:
             args, "object_storage_adoption_approval_required"
         )
     plan_progress, exact_progress = _object_storage_preservation_progress_hooks(args)
-    try:
-        if resume_requested:
-            plan = object_storage_adoption.load_object_storage_formal_adoption_plan(
-                Path(args.archive_root), manifest_sha256=expected_manifest_sha256
+
+    def load_control():
+        try:
+            return object_storage_adoption.load_object_storage_formal_adoption_plan(
+                Path(args.archive_root), manifest_sha256=expected_manifest_sha256,
+                key_map_path=Path(args.key_map) if args.key_map else None,
             )
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            raise object_storage_adoption.ObjectStorageAdoptionError(
+                "object_storage_adoption_control_invalid"
+            ) from None
+
+    try:
+        if resume_requested or status:
+            plan = load_control()
+            if ((args.store_ref and args.store_ref != plan.store_ref)
+                    or (automatic and not args.store_ref)
+                    or (not status and args.provider_kind != plan.provider_kind)):
+                raise object_storage_adoption.ObjectStorageAdoptionError(
+                    "object_storage_adoption_setup_evidence_mismatch"
+                )
+            if status or automatic:
+                recovered = adoption_recovery.discover(plan, reviewer=reviewer)
+                if status:
+                    print_json({
+                        "ok": True, "state": "formal_adoption_resume_ready",
+                        "writes_performed": False, "provider_api_called": False,
+                        "credential_values_read": False, "private_values_echoed": False,
+                        **recovered.summary,
+                    })
+                    return 0
+                resume_approval_id = recovered.approval_id
+                resume_execution_sha256 = recovered.execution_sha256
         else:
             plan = object_storage_adoption.plan_object_storage_formal_adoption(
                 Path(args.archive_root),
@@ -18944,7 +18998,9 @@ def _command_object_storage_formal_adoption(args: argparse.Namespace) -> int:
                 return _object_storage_preservation_cli_error(
                     args, "object_storage_adoption_plan_changed"
                 )
-            transport_factory = _object_storage_preservation_transport_factory(args)
+            transport_factory = adoption_recovery.bound_transport_factory(
+                plan, args, _object_storage_preservation_transport_factory(args)
+            )
             if resume_requested:
                 result = object_storage_adoption.resume_object_storage_formal_adoption(
                     plan,
@@ -18961,34 +19017,61 @@ def _command_object_storage_formal_adoption(args: argparse.Namespace) -> int:
                     transport_factory=transport_factory,
                     progress_hook=exact_progress,
                 )
-    except object_storage_adoption.ObjectStorageAdoptionError as exc:
-        return _object_storage_preservation_cli_error(args, exc.code)
-    except object_storage_preservation.ObjectStoragePreservationError as exc:
-        code = (
-            "object_storage_adoption_remote_unavailable"
-            if "remote" in exc.code
-            else "object_storage_adoption_plan_invalid"
-        )
-        return _object_storage_preservation_cli_error(args, code)
     except (
-        ExactHumanApprovalError,
-        ExactHumanApprovalWindowsError,
-        ExactHumanApprovalWorkflowError,
-        ExactOperationManifestError,
+        object_storage_adoption.ObjectStorageAdoptionError,
+        object_storage_preservation.ObjectStoragePreservationError,
+        ExactHumanApprovalError, ExactHumanApprovalWindowsError,
+        ExactHumanApprovalWorkflowError, ExactOperationManifestError,
     ) as exc:
-        return _object_storage_preservation_cli_error(
-            args,
-            str(getattr(exc, "code", "object_storage_adoption_remote_unavailable")),
+        code = exc.code
+        if isinstance(exc, object_storage_preservation.ObjectStoragePreservationError):
+            code = ("object_storage_adoption_remote_unavailable" if "remote" in code
+                    else "object_storage_adoption_plan_invalid")
+        if not (resume_requested or status or code == "exact_human_approval_state_unknown"):
+            return _object_storage_preservation_cli_error(args, code)
+        diagnostic = adoption_recovery.failure_summary(
+            manifest_sha256=expected_manifest_sha256, reviewer=reviewer, load_control=load_control,
+            reason=code, inspect=not status and code == "exact_human_approval_state_unknown",
+        )
+        cause = getattr(exc, "cause_code", None)
+        return _exact_human_approval_cli_error(
+            args, lifecycle_action="object_storage_formal_adoption", reason_code=code,
+            cause={
+                "cause_code": cause or code,
+                "cause_stage": getattr(exc, "cause_stage", None) or "adoption_recovery",
+            },
+            effects_state="none" if status else "unknown",
+            next_safe_actions=diagnostic["next_safe_actions"], progress_summary=diagnostic,
         )
     print_json(result)
     return 0 if result.get("ok", False) else 1
 
 
-def _object_storage_restore_cli_error(args: argparse.Namespace, reason_code: str) -> int:
+def _object_storage_restore_cli_error(args: argparse.Namespace, reason_code: str, *, cause_code=None) -> int:
+    cause = None
+    actions = []
+    unavailable = "object_storage_restore_remote_unavailable"
+    if cause_code == unavailable:
+        cause = {"cause_code": unavailable, "cause_stage": "domain_writer"}
+    if reason_code == unavailable or cause:
+        actions.append(
+            "Remote verification could not finish. No absence or mismatch can be inferred. "
+            "Check provider access and the operation status before resuming."
+        )
+    elif reason_code == "archive_index_rebuild_required":
+        actions.append(
+            "Refresh the generated index with archive index <archive-root> --format json, then preview "
+            "the restore again. Remote-only checks remain available with --verify-only."
+        )
+    elif reason_code in {"object_storage_restore_setup_evidence_missing", "object_storage_restore_setup_evidence_mismatch"}:
+        actions.append("Check setup registration for this exact provider and store. No remote request was made.")
     return _exact_human_approval_cli_error(
         args,
         lifecycle_action="object_storage_bytes_restore",
         reason_code=reason_code,
+        cause=cause,
+        effects_state="unknown" if cause or reason_code == unavailable else None,
+        next_safe_actions=actions,
     )
 
 
@@ -19075,6 +19158,7 @@ def command_object_storage_restore(args: argparse.Namespace) -> int:
                 progress=plan_progress,
             )
         if args.dry_run:
+            plan.require_current_index_for_location_write()
             result = plan.public_document()
         else:
             if plan.manifest is None or not secrets.compare_digest(
@@ -19128,7 +19212,8 @@ def command_object_storage_restore(args: argparse.Namespace) -> int:
         ExactOperationManifestError,
     ) as exc:
         return _object_storage_restore_cli_error(
-            args, str(getattr(exc, "code", "object_storage_restore_remote_unavailable"))
+            args, str(getattr(exc, "code", "object_storage_restore_remote_unavailable")),
+            cause_code=getattr(exc, "cause_code", None),
         )
     finally:
         if plan_progress is not None:
@@ -19158,6 +19243,15 @@ def print_object_storage_restore_result(result: dict[str, Any], output_format: s
         "already_present_count",
         "local_conflict_count",
         "remote_evidence_missing_count",
+        "pending_adoption_hint_count",
+        "missing_without_adoption_hint_count",
+        "other_store_evidence_count",
+        "presence_size_target_count",
+        "full_read_budget_count",
+        "full_read_budget_bytes",
+        "whole_byte_match_count",
+        "remote_review_counts",
+        "all_selected_bytes_verified",
         "manifest_location_updates",
     ):
         if key in result:
@@ -19187,7 +19281,11 @@ def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str
                                "migration_preparation_requires_parent_batch", "migration_ready_selection_invalid"} else
             ["Use --only with --review-git-copy to inspect the current project, registered Git worktrees, "
              "tracking results and any scope gaps. Add known extra worktrees with --related-git-worktree."]
-            if reason_code.startswith("migration_git_review_") else None
+            if reason_code.startswith("migration_git_review_") else
+            ["Preserve the remaining copies, signed selection, offload control and receipts. "
+             "Do not retry removal or infer success from a missing migration file. "
+             "If completion is uncertain, reconcile the operation before a fresh review."]
+            if getattr(args, "include_managed", False) or reason_code == "migration_pair_completion_unconfirmed" else None
         ),
     )
     if git_report is not None and isinstance(result, dict):
@@ -19216,6 +19314,12 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
     migration_inputs = [getattr(args, key, None) for key in
                         ("migration_root", "migration_ledger", "migration_key_map", "registered_store_ref")]
     verify_migration = bool(getattr(args, "verify_migration", False))
+    include_managed = getattr(args, "include_managed", False)
+    if ((include_managed and (not getattr(args, "apply_migration", None)
+                             or getattr(args, "prepare_migration_locations", False)
+                             or getattr(args, "migration_location_report", None)))
+            or (getattr(args, "private_plan_output", None) and not (include_managed and args.dry_run))):
+        return _object_storage_offload_cli_error(args, "migration_scope_invalid")
     prepare_locations = bool(getattr(args, "prepare_migration_locations", False))
     location_report = getattr(args, "migration_location_report", None)
     previous_ready = getattr(args, "previous_ready_selection_sha256", None)
@@ -19246,14 +19350,16 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
             factory = _object_storage_live_transport_factory(args,
                 invalid=lambda: migration_offload.MigrationOffloadError("migration_connection_invalid"),
                 unavailable=lambda: migration_offload.MigrationOffloadError("migration_credentials_unavailable"))
-            progress, _ = _object_storage_restore_progress_hooks(args)
+            progress, exact_progress = _object_storage_restore_progress_hooks(args)
             try:
-                return migration_offload.cleanup_selection(Path(args.archive_root), args, factory, progress=progress)
+                return migration_offload.cleanup_selection(Path(args.archive_root), args, factory, progress=progress,
+                                                            progress_hook=exact_progress)
             finally:
                 if close := getattr(progress, "close", None):
                     close()
         except (ValueError, OSError, archive_services.ArchiveServiceError, ExactHumanApprovalError,
                 ExactHumanApprovalWindowsError, ExactHumanApprovalWorkflowError, ExactOperationManifestError,
+                migration_offload.activity.ActivityCleanupError, migration_offload.cleanup.ObjectStorageCleanupError,
                 object_storage_offload.ObjectStorageOffloadError, object_storage_adoption.ObjectStorageAdoptionError,
                 object_storage_restore.ObjectStorageRestoreError, object_storage_preservation.ObjectStoragePreservationError) as error:
             return _object_storage_offload_cli_error(args, getattr(error, "code", "migration_cleanup_failed"),
@@ -19530,6 +19636,9 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
     if result.get("state") == "local_inventory_matched":
         folder = result["migration_folder"]
         managed = result["managed_folder"]
+        if budget := result.get("remote_read_budget"):
+            print(f"Full reads before retries: up to {budget['unique_object_count']} unique objects, "
+                  f"{budget['maximum_full_read_bytes']} bytes. Reuse requires a verified current version.")
         print(f"Migration folder awaiting remote verification: {folder['awaiting_remote_check_count']} files, "
               f"{folder['awaiting_remote_check_bytes']} bytes.")
         print(f"Held: {folder['held_count']} files, {folder['held_bytes']} bytes; "
@@ -19573,6 +19682,14 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         for action in result.get("next_safe_actions", []):
             print(f"Next: {action}")
         return
+    if result.get("paired_copy_review"):
+        print(f"Fresh full reads before removal: {result['fresh_full_read_count']} objects, "
+              f"{result['fresh_full_read_bytes']} bytes. Restore recreates managed bytes only.")
+        print(f"Managed copies: {result['planned_managed_bytes']} bytes. "
+              f"Migration copies: {result['planned_migration_bytes']} bytes. "
+              f"Held: {result['held_count']}.")
+        for reason, count in sorted(result["held_reasons"].items()):
+            print(f"{reason}: {count}")
     print(f"Object-storage offload {result.get('state') or 'blocked'}.")
     _print_storage_capacity_cost(result)
     print(f"Plan SHA-256: {result.get('plan_sha256') or result.get('manifest_sha256') or '-'}")
@@ -19585,6 +19702,13 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         print("Outcomes: " + ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
     for key in (
         "offload_target_count",
+        "managed_bytes_freed",
+        "migration_bytes_freed",
+        "migration_copy_count",
+        "local_path_dependency_count",
+        "windows_zone_identifier_requires_preservation_count",
+        "windows_alternate_streams_require_preservation_count",
+        "windows_stream_inventory_unavailable_count",
         "referenced_by_unminted_draft_count",
         "fidelity_source_of_unminted_draft_count",
         "below_min_age_count",
@@ -19604,6 +19728,8 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
 def command_object_storage_adopt_existing(args: argparse.Namespace) -> int:
     if bool(getattr(args, "formal_adoption", False)):
         return _command_object_storage_formal_adoption(args)
+    if getattr(args, "recovery_status", False) or getattr(args, "resume", False):
+        return _object_storage_preservation_cli_error(args, "object_storage_adoption_resume_invalid")
     if bool(getattr(args, "preserve_local_only", False)):
         return _command_object_storage_preserve_local_only(args)
     if args.approve:
@@ -36576,7 +36702,13 @@ def command_object_storage_open(args: argparse.Namespace) -> int:
                 expected_exact_approval_target_binding_sha256=binding.target_binding_sha256,
                 transport_factory=transport), printer=print_json)
     except (archive_services.ArchiveServiceError, ValueError, OSError) as error:
-        print_json({"ok": False, "blockers": [getattr(error, "code", "object_storage_open_failed")], "private_values_echoed": False})
+        code = getattr(error, "code", "object_storage_open_failed")
+        actions = []
+        if code == "object_storage_open_adoption_projection_pending":
+            actions.append(object_storage_restore.ADOPTION_RECOVERY_PREVIEW)
+        elif code == "object_storage_open_remote_location_missing":
+            actions.append("No verified location for this store. The remote object has not been queried.")
+        print_json({"ok": False, "blockers": [code], "next_safe_actions": actions, "private_values_echoed": False})
         return 1
 
 
@@ -43054,6 +43186,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     object_storage_adopt_existing.add_argument(
+        "--recovery-status", action="store_true",
+        help="With --formal-adoption --dry-run, inspect the original plan, approval, checkpoints and receipts offline.",
+    )
+    object_storage_adopt_existing.add_argument(
+        "--resume", action="store_true",
+        help="With --formal-adoption --approve, resume one matching started approval after rechecking every key.",
+    )
+    object_storage_adopt_existing.add_argument(
         "--resume-approval-id",
         help="Resume an interrupted exact preservation/adoption run using its one-use approval id.",
     )
@@ -43184,6 +43324,10 @@ def build_parser() -> argparse.ArgumentParser:
     object_storage_offload_parser.add_argument("--verify-migration", action="store_true",
         help="Verify R2 contents, including copies held because Git tracking is unknown. "
              "Save a cleanup selection only where private storage is safe. Requires current connection and credential references.")
+    object_storage_offload_parser.add_argument("--include-managed", action="store_true",
+        help="With --apply-migration, review formal captured pairs for removal after a full remote read.")
+    object_storage_offload_parser.add_argument("--private-plan-output", metavar="NEW_FILE",
+        help="Write a private per-copy report for --include-managed --dry-run outside the archive.")
     object_storage_offload_parser.add_argument("--apply-migration", metavar="SELECTION_SHA256",
         help="Inspect or apply a signed, fully verified migration selection with the registered --store-ref. "
              "Use --approve with the same --expected-manifest-sha256 and reviewer to remove only the selected copies.")

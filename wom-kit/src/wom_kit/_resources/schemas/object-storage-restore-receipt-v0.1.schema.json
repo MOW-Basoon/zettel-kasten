@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "wom-kit/object-storage-restore-receipt/v0.1",
   "title": "WOM-kit object-storage restore receipt (v0.4.28, OB-01 / OB-03)",
-  "description": "One immutable receipt per object of an approved object-storage-restore plan. The remote bytes were streamed by a full authenticated GET and compared to the object id; local bytes were written create-only or not at all. No remote key, URL, credential or local path is echoed.",
+  "description": "One immutable receipt per object of an approved object-storage-restore plan. Whole-byte checks use an authenticated GET compared to the object id. Verification-only checks can also revalidate a prior authenticated whole-GET proof against the current version. Restores are create-only. No remote key, URL, credential or local path is echoed.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -39,7 +39,7 @@
       "properties": {
         "performed": {"type": "boolean"},
         "state": {"enum": ["verified_match", "absent", "size_mismatch", "checksum_mismatch", "not_queried"]},
-        "verification_kind": {"const": "get_rehash_whole_object"},
+        "verification_kind": {"enum": ["get_rehash_whole_object", "authenticated_whole_get_revalidated"]},
         "size_match": {"type": "boolean"},
         "whole_object_sha256_match": {"type": "boolean"}
       }
