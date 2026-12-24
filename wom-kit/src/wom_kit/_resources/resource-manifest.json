@@ -1,6 +1,6 @@
 {
   "schema": "wom-kit/package-resource-manifest/v0.1",
-  "version": "0.4.80",
+  "version": "0.4.81b74",
   "source_of_truth": "wom-kit source resource directories",
   "file_count": 180,
   "files": [
@@ -1079,10 +1079,10 @@
       "sha256": "d619dc26af3216498c8392dfe838b0fe752d4bad9da998a58ca682d668fc510c"
     },
     {
-      "source": "docs/releases/v0.4.80.md",
-      "packaged": "release-notes/v0.4.80.md",
-      "bytes": 3323,
-      "sha256": "f0510001630e2c33f83331c77b0403829ff86872dfd4ae5c9c113e5bad69cd2c"
+      "source": "docs/releases/v0.4.81b74.md",
+      "packaged": "release-notes/v0.4.81b74.md",
+      "bytes": 357,
+      "sha256": "c1fd46f5eb902510feae174246aa2df41c30e85d18fc3fa4ee1ac42228d910f5"
     }
   ]
 }
