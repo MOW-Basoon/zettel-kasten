@@ -91,6 +91,22 @@ class PreservedStagingTests(unittest.TestCase):
         self.assertNotIn(str(self.folder), str(view))
         self.assertTrue(all(p.exists() for group in self.three for p in group))
 
+    def test_signed_comparison_is_private_and_changed_scope_cannot_delete_a_copy(self):
+        parent = staged.digest("parent")
+        self.proof.review.comparison = {
+            "parent_selection_sha256": parent, "operations": {"private": {"proof": "before"}},
+            "state": "receipts_confirmed", "completed_copy_count": 2}
+        plan = staged.preview(self.root, self.folder, str(self.other), reconcile_migration=parent)
+        public = staged._public(plan)
+        self.assertNotIn("private", str(public))
+        self.assertNotIn(parent, str(public))
+        self.assertEqual(public["migration_reconciliation"]["completed_copy_count"], 2)
+        self.proof.review.comparison = {**self.proof.review.comparison, "operations": {}}
+        result = self.apply(plan)
+        self.assertEqual(result["deleted_count"], 0)
+        self.assertEqual(result["held_reasons"], {"staged_cleanup_evidence_changed": 4})
+        self.assertTrue(all(p.exists() for group in self.three for p in group))
+
     def test_manifest_tamper_and_scope_change_cannot_expand_approval(self):
         plan = self.plan()
         sha = staged.digest(plan)

@@ -147,8 +147,31 @@ def _config_paths(root):
     return paths
 
 
+def diagnostic(phase, error, guard=None):
+    """Return only fixed vocabulary publicly. Paths belong in the sealed per-item review."""
+    if guard is not None and guard.failure:
+        return guard.failure
+    reason = {
+        "migration_git_review_evidence_changed": "signed_scope_changed",
+        "migration_git_review_configuration_unavailable": "configuration_unavailable",
+        "migration_git_review_change_monitor_limit": "watch_limit",
+        "migration_git_review_change_monitor_overflow": "watch_overflow",
+        "migration_git_review_administration": "git_administration",
+        "migration_git_review_evidence_unavailable": "scope_unavailable",
+    }.get(str(error), "watch_unavailable" if phase in ("watch_start", "change_detection") else "scope_unavailable")
+    return {"git_check_phase": phase, "git_change_kind": reason}, None
+
+
+def _ordinary_file_id(info):
+    if (S_ISREG(info.st_mode) and info.st_ino and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & 1024):
+        return info.st_dev, info.st_ino
+    return None
+
+
 class BatchGuard:
-    def __init__(self, group):
+    def __init__(self, group, *, progress=None):
+        self.failure = None
         self.watches = []
         self.retired = set()
         self.changed = False
@@ -174,9 +197,44 @@ class BatchGuard:
         if active is not None and active[0].operation_kind == "object_storage_offload":
             path = active[0].journal_path
             info = path.lstat()
-            if (S_ISREG(info.st_mode) and info.st_ino and info.st_nlink == 1
-                    and not getattr(info, "st_file_attributes", 0) & 1024):
-                self.journal = path, (info.st_dev, info.st_ino)
+            if identity := _ordinary_file_id(info):
+                self.journal = path, identity
+        self.progress_log = None
+        handle = getattr(progress, "_exclusive_log_handle", None)
+        if handle is not None:
+            path = Path(handle.name).absolute()
+            # The CLI preserves an existing name by appending .1, .2 etc.
+            log_name = path.with_suffix("") if path.suffix[1:].isdigit() else path
+            identity = _ordinary_file_id(os.fstat(handle.fileno()))
+            if (identity and identity == _ordinary_file_id(path.lstat()) and path.resolve(strict=True) == path
+                    and self._kind(path) == "project_file" and not path.is_relative_to(group.source)
+                    and path.name.lower() not in {".gitignore", ".gitmodules", ".gitattributes"}
+                    and log_name.suffix.lower() in {".jsonl", ".ndjson", ".log", ".txt"}):
+                self.progress_log = path, identity, handle
+
+    def _kind(self, path):
+        if path in self.configs:
+            return "git_configuration"
+        if ".git" in (part.lower() for part in path.parts) or any(path.is_relative_to(p) for p in self.group.admins):
+            if path.name.lower() in ("index", "index.lock"):
+                return "git_index"
+            if path.name.lower() in ("head", "packed-refs") or "refs" in path.parts:
+                return "git_reference"
+            return "git_metadata"
+        if path in self.group.aliases.bindings or not path.is_relative_to(self.group.project):
+            return "alias_or_external"
+        if path.is_relative_to(self.group.source):
+            return "migration_source"
+        return "project_file"
+
+    def _stop(self, phase, kind, path=None, action=None):
+        detail = {"git_check_phase": phase, "git_change_kind": kind}
+        if action is not None:
+            detail["git_event_action"] = {1: "added", 2: "removed", 3: "modified", 4: "renamed_from",
+                                          5: "renamed_to"}.get(action, "unknown")
+        self.failure = detail, path
+        self.changed = True
+        raise ValueError("migration_git_review_evidence_changed")
 
     def _outside_paths(self, group):
         paths = set()
@@ -191,6 +249,7 @@ class BatchGuard:
             paths.update(Path(hop[0]) for hop in chain)
         # Track outside marker/alias/config paths as named entries, including
         # currently missing entries. Nothing outside the scoped roots is walked.
+        self.configs = configs
         outside = {(p, p in configs): _metadata(p, config=p in configs) for p in paths | configs
                    if not any(p.is_relative_to(r) for r in self.roots)}
         if len(outside) > 2048:
@@ -203,8 +262,11 @@ class BatchGuard:
         return {k: v for k, v in os.environ.items() if k.upper() in names or k.upper().startswith("GIT_")}
 
     def seal(self, group):
-        if self.outside != self._outside_paths(group):
-            raise ValueError("migration_git_review_evidence_changed")
+        fresh = self._outside_paths(group)
+        if self.outside != fresh:
+            for key in self.outside.keys() | fresh.keys():
+                if key not in self.outside or key not in fresh or self.outside[key] != fresh[key]:
+                    self._stop("watch_start", self._kind(key[0]), key[0])
         self.group = group
         self.check()
 
@@ -212,7 +274,10 @@ class BatchGuard:
         api = _api()
         try:
             for root in self.roots:
-                self.watches.append(_Watch(api, root))
+                try:
+                    self.watches.append(_Watch(api, root))
+                except OSError:
+                    self._stop("watch_start", "watch_unavailable", root)
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -225,6 +290,7 @@ class BatchGuard:
     def check(self, candidate=None):
         if self.changed:
             raise ValueError("migration_git_review_evidence_changed")
+        phase = "before_deletion" if candidate is not None else "change_detection"
         try:
             from .migration_project_evidence import _environment_supported
             _environment_supported()
@@ -232,7 +298,7 @@ class BatchGuard:
                 info = root.lstat()
                 if ((info.st_dev, info.st_ino) != identity or not S_ISDIR(info.st_mode)
                         or getattr(info, "st_file_attributes", 0) & 1024 or root.resolve(strict=True) != root):
-                    raise ValueError("migration_git_review_evidence_changed")
+                    self._stop(phase, "watch_root_changed", root)
             events = 0
             for watch in self.watches:
                 for action, path in watch.changes():
@@ -241,11 +307,18 @@ class BatchGuard:
                         raise ValueError("migration_git_review_change_monitor_overflow")
                     if action == 2 and (path == candidate or path in self.retired):
                         continue
-                    if action == 3 and self.journal and path == self.journal[0]:
-                        info = path.lstat()
-                        if ((info.st_dev, info.st_ino) == self.journal[1] and S_ISREG(info.st_mode)
-                                and info.st_nlink == 1 and not getattr(info, "st_file_attributes", 0) & 1024):
-                            continue  # The active operation appends progress to this bound file.
+                    if self.journal and path == self.journal[0]:
+                        if action == 3 and _ordinary_file_id(path.lstat()) == self.journal[1]:
+                            continue
+                        self._stop(phase, "journal_changed", path, action)
+                    if self.progress_log and path == self.progress_log[0]:
+                        _, identity, handle = self.progress_log
+                        if action == 3 and self._kind(path) == "project_file" and not handle.closed:
+                            info = path.lstat()
+                            if (identity == _ordinary_file_id(info) == _ordinary_file_id(os.fstat(handle.fileno()))
+                                    and info.st_size == handle.tell()):
+                                continue
+                        self._stop(phase, "progress_log_changed", path, action)
                     if action == 3 and (stamp := self.group.aliases.project_stamps.get(path)):
                         # NTFS can report the ordinary parent's timestamp when a
                         # child name is removed. Individual child events are armed.
@@ -253,10 +326,14 @@ class BatchGuard:
                         if ((info.st_dev, info.st_ino) == stamp[0][:2] and S_ISDIR(info.st_mode)
                                 and not getattr(info, "st_file_attributes", 0) & 1024):
                             continue
-                    raise ValueError("migration_git_review_evidence_changed")
-            if self._environment() != self.environment or any(
-                    _metadata(path, config=config) != stamp for (path, config), stamp in self.outside.items()):
-                raise ValueError("migration_git_review_evidence_changed")
-        except (ValueError, OSError, RuntimeError):
+                    self._stop(phase, self._kind(path), path, action)
+            if self._environment() != self.environment:
+                self._stop(phase, "git_environment")
+            for (path, config), stamp in self.outside.items():
+                if _metadata(path, config=config) != stamp:
+                    self._stop(phase, self._kind(path), path)
+        except (ValueError, OSError, RuntimeError) as error:
             self.changed = True
+            if not self.failure:
+                self.failure = diagnostic(phase, error)
             raise

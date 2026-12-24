@@ -1490,6 +1490,12 @@ def _make_stage_progress_callback(
                     remaining = max(0, total - current)
                     eta = remaining / rate_per_second if rate_per_second else 0.0
                     eta_text = f"{eta:.1f}s"
+        sizes = {}
+        if stage.startswith("migration") and current is not None and total:
+            from .migration_progress import ByteProgress
+            if isinstance(message, ByteProgress):
+                eta_text = message.eta(current, total, stage_elapsed)
+                sizes = {"checked_bytes": message.checked_bytes, "total_bytes": message.total_bytes}
         if log_handle is not None:
             log_handle.write(
                 json.dumps(
@@ -1504,6 +1510,7 @@ def _make_stage_progress_callback(
                         "unit": unit if current is not None and total else None,
                         "rate_per_second": round(rate_per_second, 6) if rate_per_second is not None else None,
                         "eta": eta_text,
+                        **sizes,
                     },
                     ensure_ascii=False,
                     sort_keys=True,
@@ -1540,6 +1547,7 @@ def _make_stage_progress_callback(
 
     setattr(progress, "close", close_progress)
     setattr(progress, "log_path", log_path)
+    setattr(progress, "_exclusive_log_handle", log_handle)
     return progress
 
 
@@ -19239,7 +19247,11 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
                 invalid=lambda: migration_offload.MigrationOffloadError("migration_connection_invalid"),
                 unavailable=lambda: migration_offload.MigrationOffloadError("migration_credentials_unavailable"))
             progress, _ = _object_storage_restore_progress_hooks(args)
-            return migration_offload.cleanup_selection(Path(args.archive_root), args, factory, progress=progress)
+            try:
+                return migration_offload.cleanup_selection(Path(args.archive_root), args, factory, progress=progress)
+            finally:
+                if close := getattr(progress, "close", None):
+                    close()
         except (ValueError, OSError, archive_services.ArchiveServiceError, ExactHumanApprovalError,
                 ExactHumanApprovalWindowsError, ExactHumanApprovalWorkflowError, ExactOperationManifestError,
                 object_storage_offload.ObjectStorageOffloadError, object_storage_adoption.ObjectStorageAdoptionError,
@@ -19430,6 +19442,9 @@ def _print_migration_failures(result):
     failures = result.get("failed_items", [])
     for failure in failures[:20]:
         detail = [failure["item_ref"], failure["stage"], failure["reason_code"]]
+        for key in ("git_check_phase", "git_change_kind", "git_event_action"):
+            if failure.get(key):
+                detail.append(failure[key])
         if failure.get("provider_reason"):
             detail.append(failure["provider_reason"])
         if failure.get("http_status"):
@@ -19443,6 +19458,8 @@ def _print_migration_failures(result):
         print(f"Showing 20 of {len(failures)} held items. Use --format json for the full list.")
     for item in result.get("selected_item_copies", []):
         print(f"{item['object_id']} {item['size']} bytes  {item['path']}")
+    if result.get("selected_git_event_path"):
+        print(f"Git 보호가 감지한 변경 경로 {json.dumps(result['selected_git_event_path'], ensure_ascii=False)}")
 
 
 def print_object_storage_offload_result(result: dict[str, Any], output_format: str) -> None:
@@ -19471,8 +19488,15 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         if "previous_ready_remaining_count" in summary:
             print(f"이전 준비 목록 밖 {summary['outside_previous_ready_count']:,}개 / "
                   f"이전 준비 목록에 남은 사본 {summary['previous_ready_remaining_count']:,}개")
-            if summary["previous_failure_detail"]:
+            if summary.get("previous_failure_report_sha256"):
+                print("이전 보류 사유가 일치하는 비공개 정리 결과를 찾았습니다.")
+                for reason, count in sorted(summary["previous_failure_reasons"].items()):
+                    print(f"{reason}: {count}")
+            elif summary["previous_failure_detail"]:
                 print("이전 선택 기록만으로는 개별 실패 원인 확인 불가")
+    if "original_held_count" in result:
+        print(f"원래 선택 전부터 보류 {result['original_held_count']:,}개 / "
+              f"이번 위치 준비에서 보류 {result['preparation_held_count']:,}개")
     if result.get("reviewed_copy"):
         print(f"Selected file in the migration folder: {result['reviewed_copy']}")
         print(f"Selected object ID: {result.get('reviewed_object_id')}")
@@ -24577,7 +24601,8 @@ def command_activity_cleanup_result(args: argparse.Namespace) -> dict[str, Any]:
             from . import staged_cleanup
             writer_entered = bool(args.approve or args.resume)
             return staged_cleanup.run(args, _active_journal_progress(reporter), _execute_exact_human_approved_write)
-        if any(getattr(args, key, None) is not None for key in ("retained_migration_folder", "staged_selection_sha256", "deferred")):
+        if any(getattr(args, key, None) is not None for key in ("retained_migration_folder", "staged_selection_sha256", "deferred",
+                                                                "reconcile_migration")):
             raise activity_cleanup.ActivityCleanupError("staged_cleanup_folder_required")
         inspect_status = bool(getattr(args, "status", False))
         reconcile = bool(getattr(args, "reconcile", False))
@@ -42841,6 +42866,8 @@ def build_parser() -> argparse.ArgumentParser:
     activity_input = activity_cleanup_parser.add_mutually_exclusive_group(required=True)
     activity_input.add_argument("--request", help="Private JSON request with exact files and classification reasons.")
     activity_input.add_argument("--preserved-staged", help="Archive-relative staging folder. Only remove exact copies backed by a verified managed object and source receipt.")
+    activity_cleanup_parser.add_argument("--reconcile-migration", metavar="PARENT_SHA256",
+        help="On a fresh preserved-staged preview, compare historical writers with this original signed batch. No migration retry or remote access.")
     activity_cleanup_parser.add_argument("--retained-migration-folder", help="On preview, also require an independent matching copy under this absolute external folder. Read only.")
     activity_cleanup_parser.add_argument("--deferred", help="With --preserved-staged preview, keep the deferred entries from the same staged-cleanup-check list.")
     activity_cleanup_parser.add_argument("--staged-selection-sha256", help="Original staged selection for --restore-item to its original, empty path.")

@@ -24,6 +24,7 @@ from . import object_storage_setup_registration as setup
 from . import migration_review_control as single_control
 from . import migration_single_git_review as single_git
 from . import migration_batch_git_review as batch_git
+from .migration_progress import ByteProgress, CopyProgress
 from .remote_preservation_proof import PreservationVerifier, ProofStore
 from .operation_cancellation import checkpoint
 from .process_launch import noninteractive_creationflags
@@ -173,7 +174,7 @@ def _protected_source(root, source):
     return name.startswith(".") or name in protected
 
 
-def protect_local_references(root, inventory):
+def protect_local_references(root, inventory, *, progress=None):
     """Protect local locators even when they coexist with durable objet links.
 
     A filename (including a relative, percent-encoded or wiki link) is a
@@ -197,7 +198,11 @@ def protect_local_references(root, inventory):
         token = max(tokens, key=len, default="")
         names_by_token.setdefault(token, set()).add(name)
     referenced = set()
-    for note in services.iter_zettel_paths(root):
+    if progress:
+        progress("migration-note-links", "start checking local links in notes", 0, None)
+    for number, note in enumerate(services.iter_zettel_paths(root), 1):
+        if progress and number % 250 == 0:
+            progress("migration-note-links", f"checked {number} notes", number, None)
         try:
             raw = note.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeError):
@@ -228,6 +233,7 @@ def protect_local_references(root, inventory):
         mounted.append(Path(profile["path"]).resolve())
     allowed, held = [], list(inventory["held"])
     directories = {}
+    checks = CopyProgress(progress, "migration-copy-streams", candidates, "checking file links and alternate streams")
     for item in candidates:
         path = Path(item["path"])
         nested = _protected_directory(path.parent, source, directories)
@@ -253,6 +259,7 @@ def protect_local_references(root, inventory):
             held.append({**item, "reason": git_reason, "remote_check_only": True})
         else:
             allowed.append(item)
+        checks.advance(item)
     result = {**inventory, "matches": allowed, "held": held}
     if tracked is None:
         result["git_protection"] = {"state": "unavailable", "reason_code": "migration_git_inventory_unavailable"}
@@ -712,15 +719,19 @@ def _key_map_sha256(path):
                                       code="migration_key_map_invalid")
 
 
-def _pending_locations(root, selected, scope):
-    _, groups = preservation._read_manifest_groups(root, progress=None)
+def _pending_locations(root, selected, scope, *, progress=None):
+    _, groups = preservation._read_manifest_groups(root, progress=progress)
     pending = {}
-    for oid, key in selected.items():
+    if progress:
+        progress("migration-location-receipts", "start checking registered locations", 0, len(selected))
+    for index, (oid, key) in enumerate(selected.items(), 1):
         rows = groups.get(oid, ())
         location = restore._remote_location(rows[0], provider_kind=scope["provider"],
                     store_ref=scope["store"], archive_root=root) if len(rows) == 1 else None
         if location is None or location["remote_key"] != key:
             pending[oid] = key
+        if progress and (index % 100 == 0 or index == len(selected)):
+            progress("migration-location-receipts", "checked registered locations", index, len(selected))
     return pending
 
 
@@ -793,8 +804,7 @@ def cleanup_selection(root, args, factory, *, progress=None):
     selected = {item["object_id"]: item["remote_key"] for item in targets}
     if prepare:
         from .migration_location_preparation import prepare as prepare_batch
-        return prepare_batch(root, args, factory, record, digest, _pending_locations(root, selected, scope),
-                             progress=progress)
+        return prepare_batch(root, args, factory, record, digest, progress=progress)
     if evidence:
         if (len(targets) != 1 or evidence["candidate"] != targets[0]["path"] or
                 scope["selection"] != targets[0]["object_id"]):
@@ -821,6 +831,9 @@ def cleanup_selection(root, args, factory, *, progress=None):
         "next_safe_actions": ["Check the selected count and bytes, then use --approve with this selection SHA-256 and your reviewer label."]
                              if targets else ["Review the held reasons before repeating remote verification."]}
     if args.dry_run or not targets:
+        if batch and record.get("parent_selection_sha256"):
+            from .migration_location_preparation import held_breakdown
+            preview.update(held_breakdown(root, record))
         if evidence:
             preview["reviewed_copy"] = str(candidate.relative_to(scope["folder"]))
             preview["reviewed_object_id"] = scope["selection"]
@@ -836,7 +849,7 @@ def cleanup_selection(root, args, factory, *, progress=None):
 
     registration_metrics = None
     if batch:
-        pending = _pending_locations(root, selected, scope)
+        pending = _pending_locations(root, selected, scope, progress=progress)
         if record.get("parent_selection_sha256") and pending:
             raise MigrationOffloadError("migration_ready_locations_changed")
         if pending:
@@ -914,17 +927,33 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                                     proof_store=proofs, retry_transient_reads=True)
     failures = []
 
+    git_events = {}
+    git_failure = None
+
     def hold(item, reason, stage="cleanup_local_review", remote=None):
         retained[reason] += 1
         if batch:
-            failures.append(cleanup_failure(receipt_selection, item, reason, stage, remote))
+            row = cleanup_failure(receipt_selection, item, reason, stage, remote)
+            if reason == "migration_git_review_evidence_changed" and git_failure:
+                detail, event_path = git_failure
+                row.update(detail)
+                if event_path:
+                    event_id = str(start // 128 + 1)
+                    git_events[event_id] = str(event_path)
+                    row["git_event_id"] = event_id
+            failures.append(row)
 
-    deleted = freed = already = 0
+    deleted = freed = already = checked_bytes = 0
+    total_bytes = sum(item["size"] for item in targets) if progress else 0
     for start in range(0, len(targets), 128):
         checkpoint()
         if progress:
-            progress("migration-local-cleanup", f"removed {deleted} copies, {freed} bytes", start, len(targets))
+            message = ByteProgress(f"removed {deleted} copies, {freed} bytes", checked_bytes, total_bytes)
+            progress("migration-local-cleanup", message, start, len(targets))
+        git_failure = None
         chunk = targets[start:start + 128]
+        if progress:
+            checked_bytes += sum(item["size"] for item in chunk)
         leases = [("object", item["object_id"]) for item in chunk]
         with (TargetLeases(root, leases, heartbeat=checkpoint),
               exact_operation_writer_lock(root, heartbeat=checkpoint), ExitStack() as monitors):
@@ -959,19 +988,27 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                 continue
             guard = None
             if batch:
-                from .migration_batch_change_guard import BatchGuard
+                from .migration_batch_change_guard import BatchGuard, diagnostic
+                if progress:
+                    progress("migration-git-review", "start checking Git scope before cleanup", start, len(targets))
+                phase = "baseline_comparison"
                 try:
                     group = batch_git.checked_group(root.resolve(), source, batch)
-                    guard = monitors.enter_context(BatchGuard(group))
+                    phase = "watch_start"
+                    guard = BatchGuard(group, progress=progress)
+                    monitors.enter_context(guard)
                     # Bind fresh ownership, local references and drafts while the
                     # monitors are armed. Only previously selected removals are allowed.
                     group = batch_git.checked_group(root.resolve(), source, batch)
                     guard.seal(group)
-                except (OSError, ValueError, RuntimeError):
+                except (OSError, ValueError, RuntimeError) as error:
+                    git_failure = diagnostic(phase, error, guard)
                     for item in remaining:
                         hold(item, "migration_git_review_evidence_changed")
                     continue
-            _, groups = preservation._read_manifest_groups(root, progress=None)
+            _, groups = preservation._read_manifest_groups(root, progress=progress)
+            if progress:
+                progress("migration-drafts", "start checking draft dependencies", None, None)
             draft = offload._draft_retention_evidence(root)
             if draft.unreadable_draft_count or draft.unreadable_fidelity_receipt_count:
                 raise MigrationOffloadError("migration_retention_evidence_unreadable")
@@ -989,7 +1026,8 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                     hold(item, "manifest_changed")
                     continue
                 pending.append(item)
-            checked = protect_local_references(root, {"matches": pending, "held": [], "folder": str(source)})
+            checked = protect_local_references(root, {"matches": pending, "held": [], "folder": str(source)},
+                                               progress=progress)
             if batch and pending:
                 batch_git.reconsider(group, checked)
             if independent and pending:
@@ -1004,23 +1042,32 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
             for item in checked["held"]:
                 hold(item, item["reason"])
             _check_binding(root, scope["provider"], scope["store"], scope["remote"], transport)
+            checks = CopyProgress(progress, "migration-cleanup-batch", checked["matches"],
+                                  "checking remote content and Git protection before deletion")
             for item in checked["matches"]:
                 checkpoint()
                 path = Path(item["path"])
-                if guard and guard.changed:
-                    hold(item, "migration_git_review_evidence_changed")
-                    continue
+                if guard:
+                    try:
+                        guard.check()
+                    except (OSError, ValueError, RuntimeError) as error:
+                        git_failure = diagnostic("change_detection", error, guard)
+                        hold(item, "migration_git_review_evidence_changed")
+                        checks.advance(item)
+                        continue
                 try:
                     cleanup.assert_remote_available(root, store_ref=scope["store"], remote_key=item["remote_key"],
                                                     object_id=item["object_id"])
                 except cleanup.ObjectStorageCleanupError as error:
                     hold(item, error.code, "cleanup_remote_availability")
+                    checks.advance(item)
                     continue
                 # Each removal checks its own validator or obtains a fresh whole GET.
                 fresh = verifier.verify(key=item["remote_key"], object_id=item["object_id"],
                                         size=item["size"], heartbeat=checkpoint, require_current=True)
                 if fresh["state"] != "verified_match":
                     hold(item, "remote_" + fresh["state"], "cleanup_remote_verification", fresh)
+                    checks.advance(item)
                     continue
                 prefix = directory + "/" + activity.digest(item)[7:]
                 receipt = {"selection": receipt_selection, "item": activity.digest(item)}
@@ -1040,9 +1087,12 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                     if isinstance(error, LegacyCleanupBoundDeleteError) and (error.code in {
                         "migration_git_inventory_unavailable", "protected_project_directory"
                     } or error.code.startswith("migration_git_review_")):
+                        if guard:
+                            git_failure = diagnostic("before_deletion", error, guard)
                         hold(item, error.code, "cleanup_deletion")
                     else:
                         hold(item, "local_copy_changed_or_in_use", "cleanup_deletion")
+                    checks.advance(item)
                     continue
                 if independent:
                     single_control.save(root, digest, "done", receipt)
@@ -1053,28 +1103,33 @@ def _remove_verified_copies(root, scope, inventory, directory, digest, factory, 
                     cleanup._save_signed(root, prefix + "-done.json", receipt)
                 deleted += 1
                 freed += item["size"]
+                checks.advance(item)
     if progress:
-        progress("migration-local-cleanup", f"done removing {deleted} copies, {freed} bytes", len(targets), len(targets))
+        message = ByteProgress(f"done removing {deleted} copies, {freed} bytes", checked_bytes, total_bytes)
+        progress("migration-local-cleanup", message, len(targets), len(targets))
     result = {"schema": "wom-kit/migration-offload-cleanup/v1", "ok": not retained, "remote_io": verifier.metrics(),
             "state": "review_required" if retained else "complete", "deleted_count": deleted,
             "local_bytes_freed": freed, "already_absent_after_intent": already,
             "held_reasons": dict(retained), "managed_folder_selected_bytes": 0}
     if batch:
-        return cleanup_report(root, receipt_selection, digest, batch["project"], result, outside, failures)
+        return cleanup_report(root, receipt_selection, digest, batch["project"], result, outside, failures,
+                              git_events=git_events)
     return result
 
 
-def _batch_receipt(root, digest, item, kind, document=None):
+def _batch_receipt(root, digest, item, kind, document=None, *, reader=None):
     # Two physical copies of one object require two independent journals.
     binding = activity.digest([digest, activity.digest(item)])
     name = "batch-" + kind
     if document is None:
+        if reader is not None:
+            return reader(binding, name)
         return single_control.read(root, binding, name, optional=True)
     single_control.save(root, binding, name, document)
 
 
-def _batch_copy_state(root, parent, item):
-    receipt = _batch_receipt(root, parent, item, "done")
+def _batch_copy_state(root, parent, item, *, reader=None):
+    receipt = _batch_receipt(root, parent, item, "done", reader=reader)
     expected = {"selection": parent, "item": activity.digest(item)}
     if receipt is not None and receipt != expected:
         raise MigrationOffloadError("migration_receipt_invalid")
@@ -1085,7 +1140,7 @@ def _batch_copy_state(root, parent, item):
             return "absent_after_recorded_cleanup", None
         # An intent can precede a failed unlink. A missing path alone does
         # not identify who removed it or how much space WOM reclaimed.
-        intent = _batch_receipt(root, parent, item, "intent")
+        intent = _batch_receipt(root, parent, item, "intent", reader=reader)
         if intent is None:
             return "migration_absent_without_cleanup_receipt", None
         if intent != expected:

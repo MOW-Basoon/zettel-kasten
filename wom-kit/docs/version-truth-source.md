@@ -1,8 +1,8 @@
 # WOM-kit Version Truth Source
 
-[Verify finished operations before staged cleanup](releases/v0.4.79.md) is the v0.4.79 release candidate. The public stable baseline remains v0.4.78 until publication.
+[Reconcile partial migrations before staged cleanup](releases/v0.4.80.md) is the v0.4.80 release candidate. The public stable baseline remains v0.4.79 until publication.
 
-Status: v0.4.79 candidate — Verify finished operations before staged cleanup
+Status: v0.4.80 candidate — Reconcile partial migrations before staged cleanup
 
 Previous checkpoint: Status: v0.4.45 helper-AI core rules card, intent table and model guidance
 
@@ -54,7 +54,7 @@ Previous checkpoint: Status: v0.4.22 project-update failure truth, started-claim
 
 Previous checkpoint: Status: v0.4.21 reopened writers, one-approval intake chain, and session-owned writes
 
-Current checkpoint: Status: v0.4.79 staged cleanup verification candidate. Installed-wheel and public release verification are pending.
+Current checkpoint: Status: v0.4.80 migration reconciliation candidate. Installed-wheel and public release verification are pending.
 
 Previous checkpoint: Status: v0.4.45 helper-AI guidance with installed-wheel hash evidence
 
@@ -139,22 +139,22 @@ or runtime workflow. This page defines the safe order for checking them.
 
 ## Current Public Tool
 
-The v0.4.79 URL is a conditional release-artifact contract. Use it only after
+The v0.4.80 URL is a conditional release-artifact contract. Use it only after
 the matching public GitHub Release exists and lists the exact wheel:
 
 ```powershell
 $womBootstrapNonce = [guid]::NewGuid().ToString("N")
-$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0479-$womBootstrapNonce"
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0480-$womBootstrapNonce"
 if (Test-Path -LiteralPath $womBootstrapRoot) {
   throw "WOM bootstrap path must be new."
 }
 py -3.12 -m venv $womBootstrapRoot
 $womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
-& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.79/wom_kit-0.4.79-py3-none-any.whl"
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.80/wom_kit-0.4.80-py3-none-any.whl"
 & "$womBootstrapRoot\Scripts\archive.exe" --version
 ```
 
-Require exactly `archive 0.4.79` from a new process. The external CPython 3.12
+Require exactly `archive 0.4.80` from a new process. The external CPython 3.12
 environment and exact real `python.exe -m pip` retain the wheel SHA-256 in the
 installed PEP 610 metadata. A user-scoped tool environment without that archive
 hash is not project-updater supply evidence. A bootstrap install alone changes

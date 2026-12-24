@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.80 - 2026-12-24
+
+- Reconcile partial migration results with signed selections, per-copy receipts, current records and local paths before staged cleanup. Report Git hold stages and link private failure details on resume. See the [release notes](wom-kit/docs/releases/v0.4.80.md).
+
 ## v0.4.79 - 2026-12-23
 
 - Verify bound migration outputs before hashing staged copies, preserve pending recovery paths and report blocked operations privately. Show progress during copy comparison and project updates. See the [release notes](wom-kit/docs/releases/v0.4.79.md).

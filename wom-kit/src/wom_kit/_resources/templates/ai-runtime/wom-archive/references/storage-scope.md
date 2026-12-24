@@ -51,7 +51,7 @@
   On `staged_operations_blocked`, report `blocking_operation_count`. No scan or approval is possible.
   Keep `blocking_operations` private. Check each `operation_ref` with `status_command` and
   `recovery_plan_command` in the original archive root. Preserve partial copies, recovery evidence, locks
-  and journals. Wait or follow the recovery procedure. Preview again with a fresh private file.
+  and journals. For staged_migration_reconciliation_required, add `--reconcile-migration` with the original migration selection to a new private preview. Never replay the old approval.
 - If an `activity-cleanup` ends partial, change nothing by hand and do not
   start it again: read `pending_item_diagnosis` in the `--reconcile --dry-run`
   result (each unfinished item's step and route) and approve that exact plan

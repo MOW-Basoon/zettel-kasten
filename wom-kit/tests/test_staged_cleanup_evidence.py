@@ -79,6 +79,14 @@ class StagedCleanupEvidenceTests(unittest.TestCase):
         twin.write_bytes(self.first.read_bytes())
         self.assertEqual(self.check(twin), ("staged_capture_path_mismatch", None))
 
+    def test_bounded_unfinished_registration_protects_only_overlapping_objects(self):
+        with evidence.build(self.root, self.folder) as index:
+            index.review.protected_objects.add(self.oid)
+            self.assertEqual(self.query(index), ("staged_migration_dependency", None))
+            self.assertIsNone(self.query(index, self.second)[0])
+            self.assertTrue(index.unchanged())
+        self.assertTrue(self.first.is_file() and self.second.is_file())
+
     def test_duplicate_manifest_and_wrong_source_cannot_authorize(self):
         rows = self.manifest.read_text(encoding="utf8").splitlines()
         matched = next(line for line in rows if self.oid in line)

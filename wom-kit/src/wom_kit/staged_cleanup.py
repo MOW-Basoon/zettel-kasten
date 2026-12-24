@@ -34,9 +34,10 @@ def _require(ok, code):
         raise Error(code)
 
 
-def _evidence(root, folder, resumed_operations=()):
+def _evidence(root, folder, resumed_operations=(), reconciliation=None):
     from . import staged_cleanup_evidence
-    return staged_cleanup_evidence.build(root, folder, resumed_operations=resumed_operations)
+    return staged_cleanup_evidence.build(root, folder, resumed_operations=resumed_operations,
+                                         reconciliation=reconciliation)
 
 
 def _scope(archive_root, staged):
@@ -139,15 +140,23 @@ def _operation_digest(index):
     return digest(index.review.proofs) if index.review.proofs else None
 
 
-def preview(root, folder, other, progress=None, deferred=None):
+def preview(root, folder, other, progress=None, deferred=None, reconcile_migration=None):
     if progress:
         progress("staged-operations", "start", None, None)
-    with _evidence(root, folder) as index:
+    request = None
+    if reconcile_migration is not None:
+        _require(services.SHA256_REF_RE.fullmatch(reconcile_migration), "staged_migration_selection_unverified")
+        request = (reconcile_migration, None, progress)
+    with _evidence(root, folder, (), request) as index:
+        detail = {}
+        if request and index.review.comparison:
+            detail["migration_reconciliation"] = index.review.comparison
         if index.review.holds:
             # No candidate has been inspected. Never manufacture a per-file
             # diagnosis, an approvable selection or a restoration promise.
             return {"schema": SCHEMA, "items": [], "held": [], "migration_checked": False,
-                    "blocking_operations": index.review.holds}
+                    "blocking_operations": index.review.holds, **detail,
+                    "observed_selection_refs": sorted(index.review.known_selections)}
         _require(index.unchanged(), "staged_cleanup_evidence_changed")
         if progress:
             progress("staged-operations", "done", None, None)
@@ -187,7 +196,7 @@ def preview(root, folder, other, progress=None, deferred=None):
         material = {"schema": SCHEMA, "archive_id": services.read_archive_id(root),
                     "root": activity._directory_state(root), "folder": str(folder),
                     "folder_identity": activity._directory_state(folder), "held": held, "items": selected,
-                    "migration_checked": bool(other)}
+                    "migration_checked": bool(other), **detail}
         if index.review.proofs:
             material["operation_evidence_sha256"] = _operation_digest(index)
         if selected:
@@ -198,6 +207,7 @@ def preview(root, folder, other, progress=None, deferred=None):
 
 
 def _blocked(holds):
+    from .staged_migration_reconciliation import guidance
     count = len(holds)
     return {"schema": SCHEMA, "ok": False, "dry_run": True, "deletion_performed": False,
             "state": "staged_operations_blocked", "candidate_scan_performed": False,
@@ -209,18 +219,28 @@ def _blocked(holds):
                 f"이전 작업 또는 확인할 수 없는 기록 {count}건이 있어 사본 대조 전에 멈췄습니다. 승인할 목록은 없습니다.",
                 "비공개 검토 목록의 blocking_operations에서 작업 참조와 확인 명령을 찾으세요. "
                 "목록이 없으면 --private-plan-output으로 보관소 밖의 새 파일을 지정해 미리 보세요.",
+                *guidance(holds),
                 "보관소 폴더에서 status_command와 recovery_plan_command를 실행하세요. "
                 "참조를 확인할 수 없으면 기록을 보존하고 점검을 요청하세요.",
                 "진행 중이면 기다리세요. 복구가 필요하면 해당 작업의 복구 절차를 따르세요. "
                 "일지와 잠금을 직접 지우지 말고 확인 후 새로 미리 보세요."]}
 
 
+def _comparison(material):
+    summary = material.get("migration_reconciliation")
+    if not summary:
+        return {}
+    keys = ("state", "original_copy_count", "completed_copy_count", "remaining_copy_count",
+            "linked_partial_count", "bounded_adoption_count", "protected_object_count")
+    return {"migration_reconciliation": {k: summary[k] for k in keys if k in summary}}
+
+
 def _public(material):
     if material.get("blocking_operations"):
-        return _blocked(material["blocking_operations"])
+        return {**_blocked(material["blocking_operations"]), **_comparison(material)}
     items = material["items"]
     sha = digest(material) if items else None
-    return {"schema": SCHEMA, "ok": bool(items), "dry_run": True, "deletion_performed": False,
+    return {**_comparison(material), "schema": SCHEMA, "ok": bool(items), "dry_run": True, "deletion_performed": False,
             "state": "review_required" if items else "no_eligible_staged_copies",
             "staged_selection_sha256": sha, "plan_sha256": sha,
             "planned_copy_count": len(items), "held_count": len(material["held"]),
@@ -422,9 +442,12 @@ def _execute(root, material, reviewer, claim, progress):
     deleted = freed = prior = prior_bytes = 0
     failed = list(material["held"])
     items = material["items"]
-    with _evidence(root, folder, resumed) as index:
+    prior_review = material.get("migration_reconciliation")
+    request = (prior_review["parent_selection_sha256"], prior_review, progress) if prior_review else None
+    with _evidence(root, folder, resumed, request) as index:
         operation_hold = bool(index.review.holds)
-        replaced = material.get("operation_evidence_sha256") != _operation_digest(index)
+        replaced = (material.get("operation_evidence_sha256") != _operation_digest(index)
+                    or bool(request and digest(prior_review) != digest(index.review.comparison)))
         for count, item in enumerate(items, 1):
             checkpoint()
             if progress and (count == 1 or count % 25 == 0 or count == len(items)):
@@ -554,13 +577,15 @@ def run(args, progress, approve):
     if args.dry_run and not restore:
         _require(not args.expected_plan_sha256 and not args.staged_selection_sha256,
                  "staged_cleanup_fresh_preview_required")
-        material = preview(root, folder, args.retained_migration_folder, progress, args.deferred)
+        material = preview(root, folder, args.retained_migration_folder, progress, args.deferred,
+                           getattr(args, "reconcile_migration", None))
         view = _public(material)
         if args.private_plan_output:
             activity.write_private_plan({"root": root, "material": material}, args.private_plan_output)
             view["private_plan_written"] = True
         return view
-    _require(not args.retained_migration_folder and not args.private_plan_output and not args.deferred,
+    _require(not args.retained_migration_folder and not args.private_plan_output and not args.deferred
+             and getattr(args, "reconcile_migration", None) is None,
              "staged_cleanup_preview_only_options")
     _require(restore == bool(args.staged_selection_sha256), "staged_cleanup_restore_selection_required")
     sha = args.staged_selection_sha256 if restore else args.expected_plan_sha256
