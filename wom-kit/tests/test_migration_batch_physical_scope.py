@@ -66,7 +66,10 @@ class BatchPhysicalScopeTests(fixtures.CurrentGitProjectFixture):
         general = preparation.read_report(self.fixture.root, parent, report, targets)
         self.assertNotIn(marker_entry.name, json.dumps(general))
         detail = preparation.read_report(self.fixture.root, parent, report, targets, failures[0]["item_ref"])
-        self.assertEqual(detail["selected_git_event_path"], str(marker_entry))
+        # Windows TEMP can use the 8.3 spelling of the user directory.
+        reported = detail["selected_git_event_path"]
+        self.assertEqual(reported, str(marker_entry.resolve(strict=True)))
+        self.assertTrue(os.path.samefile(reported, marker_entry))
         self.assertEqual(detail["deleted_count"], 0)
         self.assertEqual(self.copy.read_bytes(), b"declared original")
         self.assertEqual((self.fixture.source/"owned.txt").read_bytes(), b"owned original")

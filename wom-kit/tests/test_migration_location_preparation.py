@@ -281,7 +281,10 @@ class MigrationLocationPreparationTests(fixtures.CurrentGitProjectFixture):
         code, detail = self.call(parent, connection, "--dry-run", "--migration-location-report",
                                  summary["previous_failure_report_sha256"], "--migration-item-ref",
                                  summary["previous_ready_remaining_refs"][0])
-        self.assertEqual((code, detail["selected_git_event_path"], detail["deleted_count"]), (0, str(event), 0))
+        self.assertEqual((code, detail["deleted_count"]), (0, 0))
+        reported = detail["selected_git_event_path"]
+        self.assertEqual(reported, str(event.resolve(strict=True)))
+        self.assertTrue(os.path.samefile(reported, event))
         self.assertEqual(store.reads, [])
         code, resumed = self.call(parent, connection, "--prepare-migration-locations", "--approve",
                                   "--reviewed-by", "person:test", "--expected-manifest-sha256", plan["plan_sha256"])
