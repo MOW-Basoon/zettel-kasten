@@ -77,6 +77,32 @@ Only verbatim region equality may be reported as mechanically verified.
 Summary and derivative modes always report semantic machine verification as
 false and require a human review of the exact candidate digest.
 
+## Rechecking an approved candidate (v0.4.81)
+
+New file-based drafts use v0.2 receipts. They record the available intake
+history and distinguish incomplete history from verified intake. For a v0.1
+receipt, WOM reopens the manifested object and verifies the recorded digest,
+size, comparison basis and the approved candidate. It leaves the old receipt
+intact. The absence of historical intake fields is informational. A missing
+object, changed evidence or damaged approval still blocks publication. An AI
+draft without a fidelity record still requires an attributed legacy review.
+
+Inspect `quality_check.source_comparison` on the mint preview and
+`source_comparison` in the receipt. `retain_draft_review` means the original
+approval still covers this exact candidate, including its abstract.
+`review_changed_candidate` requires review of the edit. `review_differences`
+points to a possible change in a quantity, date, assignment, negation or
+decision status. `source_to_body` numbers sentences in a faithful summary.
+`body_to_abstract` numbers sentences in its abstract. Positions start at one.
+A warning requires review even if the candidate has never changed.
+
+The local text check recognizes complete copied sentences and compares
+simple claims in Korean and English. Paraphrases, ambiguous claims and inputs
+outside its limits may return `requires_context`. An operator reviews meaning
+in context. Binary originals receive no text comparison. A matching digest
+does not certify meaning. The receipt stores codes and positions without
+the private text. Publication still needs the current approved plan.
+
 ## Approval and publication
 
 The workflow is two reviewed replays:
@@ -108,9 +134,8 @@ dry-run inputs while binding its own AI runtime identity, but v0.4.0 rejects
 the local native dialog or supply a claim. MCP `mint_zettel_check` remains
 preview-only.
 
-The fidelity source object must be UTF-8 text: the contract compares
-normalized text, so a binary original (PDF, spreadsheet, image) is refused
-with `source_fidelity_source_not_utf8`. Use its extracted or transcribed text
+For verbatim mode, a binary original is refused with
+`source_fidelity_source_not_utf8`. Use its extracted or transcribed text
 objet as the fidelity source and link the binary original to the draft with
 `zettel-objet-link --role source_document`. Linking the declared fidelity
 source itself as an asset is allowed: that one `assets[].object_id` value is

@@ -35548,6 +35548,16 @@ def _source_fidelity_bound_root_and_path(
     return canonical_root, canonical_root.joinpath(*relative.parts)
 
 
+def _source_fidelity_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous keys in both the manifest and its intake receipt."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_source_evidence_key")
+        result[key] = value
+    return result
+
+
 def _source_fidelity_manifest_records_strict(
     root: Path,
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -35570,17 +35580,6 @@ def _source_fidelity_manifest_records_strict(
     except UnicodeDecodeError:
         return [], ["source_fidelity_manifest_not_utf8"]
 
-    class DuplicateManifestKey(ValueError):
-        pass
-
-    def reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise DuplicateManifestKey(key)
-            result[key] = value
-        return result
-
     records: list[dict[str, Any]] = []
     for line in text.splitlines():
         if not line.strip():
@@ -35588,10 +35587,10 @@ def _source_fidelity_manifest_records_strict(
         try:
             record = json.loads(
                 line,
-                object_pairs_hook=reject_duplicate_pairs,
+                object_pairs_hook=_source_fidelity_json_object,
                 parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
             )
-        except (DuplicateManifestKey, json.JSONDecodeError, ValueError, RecursionError):
+        except (ValueError, RecursionError):
             blockers.append("source_fidelity_manifest_invalid")
             break
         if not isinstance(record, dict):
@@ -35599,6 +35598,12 @@ def _source_fidelity_manifest_records_strict(
             break
         records.append(record)
     return records, unique_preserve_order(blockers)
+
+
+_FIDELITY_INTAKE_KINDS = (
+    "local_path", "source_map_item", "source_map_relative_path",
+    "provider_object", "objet_ref", "object_id", "ai_artifact",
+)
 
 
 def _source_fidelity_manifest_object_provenance(
@@ -35635,38 +35640,59 @@ def _source_fidelity_manifest_object_provenance(
             normalized_receipt = normalize_archive_relative_path(
                 receipt_relative
             )
-            receipt_path = resolve_archive_relative_path(
-                root, normalized_receipt
+            if not normalized_receipt.startswith("receipts/sources/"):
+                raise ValueError("invalid_intake_receipt_path")
+            # Resolve root and candidate together. Windows may use the short
+            # spelling of this directory in one process and the long in another.
+            receipt_path = root.joinpath(*PurePosixPath(normalized_receipt).parts)
+            bound_root, bound_path = _source_fidelity_bound_root_and_path(
+                root, receipt_path
             )
             with _hold_activity_group_evidence_file(
-                root,
-                receipt_path,
+                bound_root,
+                bound_path,
                 max_bytes=1024 * 1024,
             ) as snapshot:
-                plan = json.loads(snapshot["raw"].decode("utf-8"))
+                plan = json.loads(
+                    snapshot["raw"].decode("utf-8"),
+                    object_pairs_hook=_source_fidelity_json_object,
+                    parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
+                )
             if (
                 isinstance(plan, dict)
                 and sha256_json_value(plan) == plan_sha256
+                and plan.get("archive_id") == read_archive_id(root)
             ):
+                plan_blockers: list[str] = []
+                prepare_source_intake_plan_for_draft(plan, plan_blockers)
                 role_value = plan.get("source_role")
                 kind_value = plan.get("input_kind")
                 source_role = (
                     role_value
-                    if isinstance(role_value, str)
+                    if not plan_blockers
+                    and isinstance(role_value, str)
                     and role_value in SOURCE_INTAKE_ROLES
                     else None
                 )
-                input_kind = (
-                    kind_value
-                    if isinstance(kind_value, str) and kind_value
-                    else None
+                input_kind = kind_value if kind_value in _FIDELITY_INTAKE_KINDS else None
+                # The capture manifest links the plan to the approved bytes.
+                # A direct objet plan must also refer to this exact object.
+                object_id = record.get("object_id")
+                objet = plan.get("objet_ref")
+                intake_receipt_verified = bool(
+                    source_role and input_kind and object_id
+                    and manifest_provenance.get("approved_object_id") == object_id
+                    and (
+                        input_kind not in {"object_id", "objet_ref"}
+                        or (isinstance(objet, dict) and objet.get("object_id") == object_id)
+                    )
                 )
-                intake_receipt_verified = bool(source_role and input_kind)
         except (
             ArchivePathError,
             OSError,
             UnicodeError,
-            json.JSONDecodeError,
+            RecursionError,
+            TypeError,
             ValueError,
         ):
             pass
@@ -35691,8 +35717,8 @@ def _source_fidelity_manifest_object_provenance(
     return {
         "binding_state": binding_state,
         "captured_at": captured_at,
-        "source_role": source_role,
-        "input_kind": input_kind,
+        "source_role": source_role if intake_receipt_verified else None,
+        "input_kind": input_kind if intake_receipt_verified else None,
         "source_intake_plan_sha256": (
             plan_sha256 if intake_receipt_verified else None
         ),
@@ -36952,15 +36978,38 @@ def _source_fidelity_safe_projection(
         "source_locator_stored": False,
     }
     if fidelity_schema == SOURCE_FIDELITY_SCHEMA_V2:
+        source_role = (
+            source.get("source_role")
+            if authority_kind == "reviewed_session_evidence"
+            else provenance.get("source_role")
+        )
+        # Mint receives the already verified public projection, with no
+        # private source member. Carry only the three bounded authority fields.
+        if publication_plan_sha256 and "source" not in fidelity:
+            authority_kind = fidelity.get("authority_kind")
+            authority_binding_state = fidelity.get("authority_binding_state")
+            source_role = fidelity.get("source_role")
+            if authority_kind == "manifested_object":
+                if authority_binding_state not in ("manifest_intake_bound", "legacy_unbound"):
+                    return None
+                if source_role is not None and (
+                    not isinstance(source_role, str) or source_role not in SOURCE_INTAKE_ROLES
+                ):
+                    return None
+            elif authority_kind == "reviewed_session_evidence":
+                if (
+                    authority_binding_state != "reviewed_session_evidence"
+                    or not isinstance(source_role, str)
+                    or source_role not in SOURCE_FIDELITY_SESSION_SOURCE_ROLES
+                ):
+                    return None
+            else:
+                return None
         projection.update(
             {
                 "authority_kind": authority_kind,
                 "authority_binding_state": authority_binding_state,
-                "source_role": (
-                    source.get("source_role")
-                    if authority_kind == "reviewed_session_evidence"
-                    else provenance.get("source_role")
-                ),
+                "source_role": source_role,
             }
         )
     if review_state:
@@ -37160,27 +37209,15 @@ def _source_fidelity_prepare_candidate(
         and source_has_reviewable_text
         and "circular_self_source" not in blockers
     )
-    authority_kind = source.get("authority_kind")
-    fidelity_schema = (
-        SOURCE_FIDELITY_SCHEMA_V2
-        if authority_kind == "reviewed_session_evidence"
-        else SOURCE_FIDELITY_SCHEMA_V1
-    )
-    receipt_source = (
-        source
-        if fidelity_schema == SOURCE_FIDELITY_SCHEMA_V2
-        else {
-            key: value
-            for key, value in source.items()
-            if key not in {"authority_kind", "provenance"}
-        }
-    )
+    # Bind the same private evidence at draft and publication time, including
+    # an explicit legacy_unbound when intake facts cannot be reconstructed.
+    # Existing v0.1 receipts keep their original plan and read path.
     fidelity = {
-        "schema": fidelity_schema,
+        "schema": SOURCE_FIDELITY_SCHEMA_V2,
         "mode": mode,
         "audience": audience,
         "comparison_basis": source_comparison_basis,
-        "source": receipt_source,
+        "source": source,
         "region": region,
         "byte_exact": False,
         "mechanically_verified": mechanically_verified,
@@ -37195,7 +37232,7 @@ def _source_fidelity_prepare_candidate(
         "source-fidelity-evidence:"
         + _source_fidelity_digest_json(
             {
-                "source": receipt_source,
+                "source": source,
                 "region": region,
                 "mode": mode,
                 "audience": audience,
@@ -38872,10 +38909,10 @@ def _source_fidelity_private_receipt_shape_valid_v2(value: Any) -> bool:
         }
         if not isinstance(provenance, dict) or set(provenance) != expected_provenance_keys:
             return False
-        if provenance.get("binding_state") not in {
+        if provenance.get("binding_state") not in (
             "manifest_intake_bound",
             "legacy_unbound",
-        }:
+        ):
             return False
         captured_at = provenance.get("captured_at")
         if captured_at is not None and (
@@ -38886,14 +38923,22 @@ def _source_fidelity_private_receipt_shape_valid_v2(value: Any) -> bool:
             is None
         ):
             return False
-        if provenance.get("source_role") is not None and provenance.get(
-            "source_role"
-        ) not in SOURCE_INTAKE_ROLES:
+        source_role = provenance.get("source_role")
+        if source_role is not None and (
+            not isinstance(source_role, str) or source_role not in SOURCE_INTAKE_ROLES
+        ):
+            return False
+        input_kind = provenance.get("input_kind")
+        if input_kind is not None and input_kind not in _FIDELITY_INTAKE_KINDS:
             return False
         plan_sha = provenance.get("source_intake_plan_sha256")
         if plan_sha is not None and (
             not isinstance(plan_sha, str)
             or re.fullmatch(r"sha256:[0-9a-f]{64}", plan_sha) is None
+        ):
+            return False
+        if provenance["binding_state"] == "manifest_intake_bound" and not (
+            captured_at and source_role and input_kind and plan_sha
         ):
             return False
         if (
@@ -39270,8 +39315,6 @@ def _source_fidelity_verify_for_mint(
             else "legacy_unbound"
         )
     )
-    if fidelity_schema == SOURCE_FIDELITY_SCHEMA_V1:
-        warnings.append("legacy_source_fidelity_authority_unbound")
     if mode not in SOURCE_FIDELITY_MODES:
         blockers.append("source_fidelity_mode_invalid")
     if audience not in ZET_QUALITY_AUDIENCES:
@@ -39321,6 +39364,9 @@ def _source_fidelity_verify_for_mint(
                 ),
             )
         )
+        # A V1 receipt can prove the original bytes but cannot attest the
+        # intake history. Keep current provenance for the self-source check.
+        current_provenance = (current_source or {}).get("provenance") or {}
         if (
             fidelity_schema == SOURCE_FIDELITY_SCHEMA_V1
             and isinstance(current_source, dict)
@@ -39488,12 +39534,8 @@ def _source_fidelity_verify_for_mint(
                 )
             ):
                 blockers.append("circular_self_source")
-        elif fidelity_schema == SOURCE_FIDELITY_SCHEMA_V2:
-            object_provenance = (
-                source_meta.get("provenance")
-                if isinstance(source_meta.get("provenance"), dict)
-                else {}
-            )
+        else:
+            object_provenance = current_provenance
             if (
                 not object_provenance.get("independent_external_provenance")
                 and (
@@ -39589,6 +39631,26 @@ def _source_fidelity_verify_for_mint(
             region=current_region,
             frontmatter=frontmatter,
         )
+    comparison = None
+    if not blockers and normalized_source is not None:
+        from .mint_content_review import compare_reviewed_candidate
+
+        comparison = compare_reviewed_candidate(
+            mode=mode,
+            source=(
+                normalized_source
+                if stored_comparison_basis == SOURCE_FIDELITY_COMPARISON_BASIS
+                else None
+            ),
+            body=body_bytes,
+            abstract=frontmatter.get("abstract"),
+            approved_candidate_unchanged=bool(
+                current_plan_sha256 and current_plan_sha256 == creation_plan_sha256
+            ),
+            historical_intake_bound=authority_binding_state in {
+                "manifest_intake_bound", "reviewed_session_evidence"
+            },
+        )
     safe_fidelity = _source_fidelity_safe_projection(
         fidelity,
         review_state=(
@@ -39623,6 +39685,7 @@ def _source_fidelity_verify_for_mint(
         "current_body_sha256": (
             None if privacy_blocked else current_body_sha256
         ),
+        "source_comparison": comparison,
         "source_fidelity": None if privacy_blocked else safe_fidelity,
         "authority_binding_state": (
             None if privacy_blocked else authority_binding_state
@@ -50296,6 +50359,21 @@ def mint_zettel_dry_run(
     warning_explanations = mint_warning_explanations(
         body, archive_root=root, title=source_frontmatter.get("title"), frontmatter=source_frontmatter,
     )
+    comparison = fidelity_verification.get("source_comparison")
+    if comparison:
+        # quality_check is covered by the exact approval digest. Record only
+        # fixed codes and sentence positions, never source text or locators.
+        quality_check["source_comparison"] = comparison
+        for pair in ("source_to_body", "body_to_abstract"):
+            findings = comparison[pair]["findings"]
+            if findings:
+                warning_explanations.append({
+                    "code": f"{pair}_difference_requires_review",
+                    "category": "summary_difference",
+                    "detector": "source_summary_review",
+                    "rule": pair,
+                    "findings": findings,
+                })
     quality_check["warning_explanations"] = warning_explanations
     quality_check.setdefault("privacy_guards", {})["matched_status_markers_echoed"] = False
     if any(item.get("category") == "legacy_identifier" for item in warning_explanations):
@@ -50326,6 +50404,8 @@ def mint_zettel_dry_run(
             fidelity_verification.get("current_plan_sha256")
         ),
     )
+    if comparison:
+        receipt_preview["source_comparison"] = comparison
     _emit_mint_progress(progress_callback, "receipt_plan", "done", 1, 1)
     _emit_mint_progress(progress_callback, "self_contained", "start", 0, 1)
     self_contained_check = zettel_self_contained_assessment(source_frontmatter, body)
@@ -50608,6 +50688,10 @@ def mint_zettel(
         raise ArchiveServiceError(
             "Minting source fidelity plan changed after dry-run."
         )
+    if current_fidelity_verification.get("source_comparison") != dry_run[
+        "receipt_preview"
+    ].get("source_comparison"):
+        raise ArchiveServiceError("Minting source comparison changed after dry-run.")
     fidelity_raw_snapshot = current_fidelity_verification.get(
         "raw_snapshot"
     )
@@ -50804,6 +50888,11 @@ def mint_zettel(
             ),
             "source_fidelity_publication_plan_sha256": (
                 current_fidelity_plan
+            ),
+            **(
+                {"source_comparison": current_fidelity_verification["source_comparison"]}
+                if current_fidelity_verification.get("source_comparison")
+                else {}
             ),
             "first_read_check": current_first_read_check,
             "abstract_review_basis": abstract_review_basis,

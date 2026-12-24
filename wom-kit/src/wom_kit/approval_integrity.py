@@ -1000,7 +1000,7 @@ def _fidelity_receipt_shape_and_bindings_valid(
             "region": region,
             "mode": mode,
             "audience": fidelity["audience"],
-            "comparison_basis": "utf8_newlines_lf",
+            "comparison_basis": fidelity["comparison_basis"],
         }
     )[:24]
     if not hmac.compare_digest(fidelity["evidence_id"], expected_evidence_id):
@@ -1026,6 +1026,10 @@ def _fidelity_receipt_shape_and_bindings_valid(
             "frontmatter_authority_sha256": receipt[
                 "frontmatter_authority_sha256"
             ],
+            **(
+                {"work_session_scope_sha256": receipt["work_session_scope_sha256"]}
+                if "work_session_scope_sha256" in receipt else {}
+            ),
         }
     )
     if not hmac.compare_digest(plan_sha256, expected_plan):

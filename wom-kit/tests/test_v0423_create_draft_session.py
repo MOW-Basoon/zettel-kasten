@@ -17,7 +17,7 @@ import unittest
 from jsonschema import Draft202012Validator
 
 from wom_kit import archive_cli as cli
-from wom_kit import archive_services
+from wom_kit import approval_integrity, archive_services
 from wom_kit import work_session_native_write as native_write
 import test_v0420_session_intake_git_public_workflow as _session_fixture
 
@@ -108,13 +108,17 @@ class CreateDraftSessionTests(unittest.TestCase):
         self.assertEqual(receipt["work_session_binding"]["work_session_ref"], task["session"])
         self.assertEqual(receipt["work_session_binding"]["binding_sha256"], session["work_session_binding_sha256"])
         self.assertEqual(receipt["source_fidelity_plan_sha256"], bound["source_fidelity_plan_sha256"])
-        schema = json.loads((KIT_ROOT / "schemas" / "source-fidelity-draft-receipt.schema.json").read_text(encoding="utf-8"))
+        schema = json.loads((KIT_ROOT / "schemas" / "source-fidelity-draft-receipt-v0.2.schema.json").read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema).validate(receipt)
-        self.assertTrue(archive_services._source_fidelity_private_receipt_shape_valid_v1(receipt))
+        self.assertTrue(archive_services._source_fidelity_private_receipt_shape_valid_v2(receipt))
+        self.assertTrue(approval_integrity._fidelity_receipt_shape_and_bindings_valid(
+            receipt, archive_id=receipt["archive_id"], affected_id=receipt["draft_id"],
+            plan_sha256=receipt["source_fidelity_plan_sha256"],
+        ))
         broken = dict(receipt)
         del broken["work_session_scope_sha256"]
-        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v1(broken))
+        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v2(broken))
 
         # the actor recorded the completed operation; nothing is left pending
         after = self.routing(task).read().document()

@@ -178,6 +178,29 @@ class SourceFidelityV03313Tests(unittest.TestCase):
         self.assertEqual(indexed["index_state"], "current", indexed)
         return object_id
 
+    def bind_intake_receipt(self, object_id: str) -> Path:
+        plan = archive_services.source_intake_plan(
+            self.root, object_id=object_id, source_role="primary_source"
+        )
+        self.assertTrue(plan["ok"], plan)
+        digest = archive_services.sha256_json_value(plan)
+        relative = archive_services.source_intake_record_path(digest)
+        receipt = self.root / relative
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text(json.dumps(plan), encoding="utf-8")
+        manifest = self.root / "objects" / "manifests" / "files.jsonl"
+        record = json.loads(manifest.read_text(encoding="utf-8"))
+        record["provenance"].update(
+            captured_at="2026-08-09T12:00:00Z",
+            approved_object_id=object_id,
+            source_intake_plan_sha256=digest,
+            source_intake_receipt_path=relative,
+            source_staged_path="staged/private-original.txt",
+        )
+        manifest.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        archive_services.index_archive(self.root)
+        return receipt
+
     def archive_file_snapshot(self) -> dict[str, str]:
         return {
             path.relative_to(self.root).as_posix(): hashlib.sha256(
@@ -378,7 +401,7 @@ class SourceFidelityV03313Tests(unittest.TestCase):
             (
                 Path(__file__).parents[1]
                 / "schemas"
-                / "source-fidelity-draft-receipt.schema.json"
+                / "source-fidelity-draft-receipt-v0.2.schema.json"
             ).read_text(encoding="utf-8")
         )
         Draft202012Validator.check_schema(receipt_schema)
@@ -416,7 +439,7 @@ class SourceFidelityV03313Tests(unittest.TestCase):
             (
                 Path(__file__).parents[1]
                 / "schemas"
-                / "source-fidelity-draft-receipt.schema.json"
+                / "source-fidelity-draft-receipt-v0.2.schema.json"
             ).read_text(encoding="utf-8")
         )
         validator = Draft202012Validator(schema)
@@ -1629,6 +1652,122 @@ class SourceFidelityV03313Tests(unittest.TestCase):
                     secret, json.dumps(verification, ensure_ascii=False)
                 )
 
+    def test_legacy_object_receipt_rechecks_without_rewriting_or_inventing_intake(self) -> None:
+        # Exercise the real create and mint paths with the private source
+        # projection used by v0.4.80. Only the fixture writer uses v0.1.
+        prepare = archive_services._source_fidelity_prepare_candidate
+
+        def old_candidate(*args, **kwargs):
+            body, fidelity, blockers = prepare(*args, **kwargs)
+            fidelity["schema"] = "wom-kit/source-fidelity/v0.1"
+            fidelity["source"].pop("authority_kind")
+            fidelity["source"].pop("provenance")
+            evidence = {
+                key: fidelity[key]
+                for key in ("source", "region", "mode", "audience", "comparison_basis")
+            }
+            fidelity["evidence_id"] = (
+                "source-fidelity-evidence:"
+                + archive_services._source_fidelity_digest_json(evidence)[:24]
+            )
+            return body, fidelity, blockers
+
+        text = "The annual budget for the maintenance project remains under review by the planning team."
+        object_id = self.manifested_source(text.encode("utf-8"))
+        self.bind_intake_receipt(object_id)
+        kwargs = self.ai_kwargs(object_id, body=text, mode="faithful_summary")
+        kwargs["abstract"] = text
+        with patch.object(archive_services, "_source_fidelity_prepare_candidate", old_candidate):
+            created = self.create_approved(kwargs)
+        receipt = self.root / created["source_fidelity_draft_receipt_path"]
+        original = receipt.read_bytes()
+        schema = json.loads(
+            (Path(__file__).parents[1] / "schemas" / "source-fidelity-draft-receipt.schema.json")
+            .read_text(encoding="utf-8")
+        )
+        Draft202012Validator(schema).validate(json.loads(original))
+        archive_services.index_archive(self.root)
+        preview = archive_services.mint_zettel_dry_run(
+            self.root,
+            relative_path=created["path"],
+            affirmations={
+                "one_clear_purpose": "person:fidelity-test",
+                "sensitive_content_reviewed": "person:fidelity-test",
+            },
+        )
+        self.assertTrue(preview["ok"], preview["blockers"])
+        self.assertNotIn("legacy_source_fidelity_authority_unbound", preview["warnings"])
+        comparison = preview["quality_check"]["source_comparison"]
+        self.assertTrue(comparison["approved_candidate_unchanged"])
+        self.assertFalse(comparison["historical_intake_bound"])
+        self.assertEqual(receipt.read_bytes(), original)
+
+    def test_manifested_object_draft_binds_intake_and_detects_receipt_drift(self) -> None:
+        object_id = self.manifested_source(b"Original source for a new summary.")
+        kwargs = self.ai_kwargs(
+            object_id, body="A short summary of a synthetic record.",
+            mode="faithful_summary",
+        )
+        unbound = archive_services.create_draft_zettel(self.root, dry_run=True, **kwargs)
+        self.assertTrue(unbound["ok"], unbound)
+        self.assertEqual(unbound["source_fidelity"]["schema"], "wom-kit/source-fidelity/v0.2")
+        self.assertEqual(unbound["source_fidelity"]["authority_binding_state"], "legacy_unbound")
+
+        intake = self.bind_intake_receipt(object_id)
+        result = self.create_approved(kwargs)
+        self.assertNotEqual(
+            unbound["source_fidelity_plan_sha256"], result["source_fidelity_plan_sha256"]
+        )
+        projection = result["source_fidelity"]
+        self.assertEqual(projection["authority_kind"], "manifested_object")
+        self.assertEqual(projection["authority_binding_state"], "manifest_intake_bound")
+        self.assertEqual(projection["source_role"], "primary_source")
+        self.assertFalse(projection["semantic_fidelity_machine_verified"])
+        self.assertNotIn("private-original", json.dumps(result))
+        self.assertNotIn(object_id, json.dumps(result))
+        receipt = json.loads(
+            (self.root / result["source_fidelity_draft_receipt_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(receipt["schema"], "wom-kit/source-fidelity-draft-receipt/v0.2")
+        self.assertNotIn("private-original", json.dumps(receipt))
+        self.assertEqual(
+            receipt["source_fidelity"]["source"]["provenance"]["source_intake_plan_sha256"],
+            archive_services.sha256_json_value(json.loads(intake.read_text(encoding="utf-8"))),
+        )
+        path = self.root / result["path"]
+        checked = archive_services._source_fidelity_verify_for_mint(self.root, path, affirmations=None)
+        self.assertTrue(checked["ok"], checked)
+        manifest = self.root / "objects" / "manifests" / "files.jsonl"
+        record = json.loads(manifest.read_bytes())
+        for invalid in ("sha256:" + "0" * 64, [], None):
+            record["provenance"]["approved_object_id"] = invalid
+            untrusted = archive_services._source_fidelity_manifest_object_provenance(
+                self.root, record
+            )
+            self.assertEqual(untrusted["binding_state"], "legacy_unbound")
+            self.assertIsNone(untrusted["source_role"])
+            self.assertIsNone(untrusted["input_kind"])
+            self.assertIsNone(untrusted["source_intake_plan_sha256"])
+        record["provenance"].pop("approved_object_id")
+        duplicate = intake.read_text(encoding="utf-8").replace(
+            "{", '{"source_role": "derived_context", ', 1
+        )
+        for changed, content in (
+            (manifest, json.dumps(record)), (intake, duplicate), (intake, "{}")
+        ):
+            original = changed.read_bytes()
+            try:
+                changed.write_text(content, encoding="utf-8")
+                before = self.archive_file_snapshot()
+                drift = archive_services._source_fidelity_verify_for_mint(
+                    self.root, path, affirmations=None
+                )
+                self.assertFalse(drift["ok"], drift)
+                self.assertIn("source_fidelity_source_authority_drift", drift["blockers"])
+                self.assertEqual(before, self.archive_file_snapshot())
+            finally:
+                changed.write_bytes(original)
+
     def test_mint_uses_current_plan_and_preserves_raw_body_bytes(self) -> None:
         source_text = (
             "  Reviewed source leading spaces\n"
@@ -1636,6 +1775,7 @@ class SourceFidelityV03313Tests(unittest.TestCase):
             "Human name and phone 010-1111-2222 😀 אבג\n\n\n"
         )
         object_id = self.manifested_source(source_text.encode("utf-8"))
+        self.bind_intake_receipt(object_id)
         result = self.create_approved(
             self.ai_kwargs(
                 object_id,
@@ -1689,6 +1829,11 @@ class SourceFidelityV03313Tests(unittest.TestCase):
             self.root, canonical
         )
         self.assertTrue(canonical_snapshot["ok"], canonical_snapshot)
+        projection = canonical_snapshot["frontmatter"]["source_fidelity"]
+        self.assertEqual(projection["authority_kind"], "manifested_object")
+        self.assertEqual(projection["authority_binding_state"], "manifest_intake_bound")
+        self.assertEqual(projection["source_role"], "primary_source")
+        self.assertNotIn("source", projection)
         self.assertEqual(
             canonical_snapshot["body_bytes"], source_text.encode("utf-8")
         )

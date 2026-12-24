@@ -106,13 +106,13 @@ before approving any frontmatter rewrite.
 Current public baseline:
 
 ```text
-v0.4.80
+v0.4.81
 ```
 
 Previous public baseline:
 
 ```text
-v0.4.79
+v0.4.80
 ```
 
 This baseline is for early review and prototyping. It is not yet a stable `v1.0.0` protocol.
