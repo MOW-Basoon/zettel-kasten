@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.81 Review source evidence and summary differences before publishing
+
+Preview the zet again. Review the flagged sentences against the source before publishing. See the [release notes](wom-kit/docs/releases/v0.4.81.md).
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0481-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.81/wom_kit-0.4.81-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.80 Review partial migrations before staged cleanup
 
 Use the original signed migration selection to compare partial results before approving a new staged selection. See the [release notes](wom-kit/docs/releases/v0.4.80.md).
@@ -17,14 +30,7 @@ $womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scrip
 
 Inspect the private review list for blocked operations. Review the exact staged copies before approving cleanup. See the [release notes](wom-kit/docs/releases/v0.4.79.md).
 
-```powershell
-$womBootstrapNonce = [guid]::NewGuid().ToString("N")
-$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0479-$womBootstrapNonce"
-py -3.12 -m venv $womBootstrapRoot
-$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
-& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.79/wom_kit-0.4.79-py3-none-any.whl"
-& "$womBootstrapRoot\Scripts\archive.exe" --version
-```
+Use the current version above to update directly.
 
 ## v0.4.78 Check the permission scope of this conversation
 

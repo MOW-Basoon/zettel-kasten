@@ -11,7 +11,7 @@ import unittest
 
 from jsonschema import Draft202012Validator
 
-from wom_kit import archive_services
+from wom_kit import approval_integrity, archive_services
 
 import test_v03313_source_fidelity as _fixture_module
 
@@ -32,7 +32,7 @@ class BinaryFidelitySourceTests(unittest.TestCase):
 
     def receipt_schema(self) -> Draft202012Validator:
         schema = json.loads(
-            (KIT_ROOT / "schemas" / "source-fidelity-draft-receipt.schema.json").read_text(encoding="utf-8")
+            (KIT_ROOT / "schemas" / "source-fidelity-draft-receipt-v0.2.schema.json").read_text(encoding="utf-8")
         )
         Draft202012Validator.check_schema(schema)
         return Draft202012Validator(schema)
@@ -131,7 +131,11 @@ class BinaryFidelitySourceTests(unittest.TestCase):
         result = self.create_approved(kwargs)
         receipt = json.loads((self.root / result["source_fidelity_draft_receipt_path"]).read_text(encoding="utf-8"))
         fidelity = receipt["source_fidelity"]
-        self.assertTrue(archive_services._source_fidelity_private_receipt_shape_valid_v1(receipt))
+        self.assertTrue(archive_services._source_fidelity_private_receipt_shape_valid_v2(receipt))
+        self.assertTrue(approval_integrity._fidelity_receipt_shape_and_bindings_valid(
+            receipt, archive_id=receipt["archive_id"], affected_id=receipt["draft_id"],
+            plan_sha256=receipt["source_fidelity_plan_sha256"],
+        ))
 
         def variant(**changes):
             document = json.loads(json.dumps(receipt))
@@ -141,14 +145,14 @@ class BinaryFidelitySourceTests(unittest.TestCase):
                 (block["source"] if target == "source" else block)[field or target] = value
             return document
 
-        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v1(variant(mode="verbatim")))
-        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v1(
+        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v2(variant(mode="verbatim")))
+        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v2(
             variant(source__newline_transformation_applied=True)))
-        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v1(
+        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v2(
             variant(source__normalized_sha256="0" * 64)))
-        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v1(
+        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v2(
             variant(source__comparison_basis="utf8_newlines_lf")))
-        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v1(
+        self.assertFalse(archive_services._source_fidelity_private_receipt_shape_valid_v2(
             variant(comparison_basis="wire")))
         # the schema refuses an unknown basis as well
         with self.assertRaises(Exception):

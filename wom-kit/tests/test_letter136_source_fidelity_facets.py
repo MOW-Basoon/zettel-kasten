@@ -13,6 +13,7 @@ from unittest import mock
 from jsonschema import Draft202012Validator
 
 from wom_kit import (
+    approval_integrity,
     archive_cli,
     archive_services,
     mcp_server,
@@ -444,6 +445,11 @@ class Letter136SourceFidelityFacetTests(unittest.TestCase):
         )
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema).validate(receipt)
+        self.assertNotIn("work_session_scope_sha256", receipt)
+        self.assertTrue(approval_integrity._fidelity_receipt_shape_and_bindings_valid(
+            receipt, archive_id=receipt["archive_id"], affected_id=receipt["draft_id"],
+            plan_sha256=receipt["source_fidelity_plan_sha256"],
+        ))
         verification = archive_services._source_fidelity_verify_for_mint(
             self.root,
             self.root / written["path"],
@@ -454,6 +460,13 @@ class Letter136SourceFidelityFacetTests(unittest.TestCase):
             verification["authority_binding_state"],
             "reviewed_session_evidence",
         )
+        published = archive_services._source_fidelity_safe_projection(
+            verification["source_fidelity"],
+            publication_plan_sha256=verification["current_plan_sha256"],
+        )
+        self.assertEqual(published["authority_kind"], "reviewed_session_evidence")
+        self.assertEqual(published["authority_binding_state"], "reviewed_session_evidence")
+        self.assertEqual(published["source_role"], receipt["source_fidelity"]["source"]["source_role"])
 
     def test_circular_self_source_is_blocked_by_positive_evidence(self) -> None:
         approved, _ = self.approved_session_evidence(
@@ -474,7 +487,7 @@ class Letter136SourceFidelityFacetTests(unittest.TestCase):
         self.assertIn("circular_self_source", preview["blockers"])
         self.assertFalse(preview["source_fidelity"]["mechanically_verified"])
 
-    def test_scratch_captured_object_self_source_is_blocked_but_v01_remains_readable(self) -> None:
+    def test_scratch_captured_object_self_source_is_blocked_with_v02_evidence(self) -> None:
         raw = b"AI-authored candidate later captured as its own object.\n"
         staged_relative = ".wom-scratch/candidate-body.txt"
         staged_path = self.root.joinpath(*staged_relative.split("/"))
@@ -544,7 +557,7 @@ class Letter136SourceFidelityFacetTests(unittest.TestCase):
         self.assertIn("circular_self_source", preview["blockers"])
         self.assertEqual(
             preview["source_fidelity"]["schema"],
-            archive_services.SOURCE_FIDELITY_SCHEMA_V1,
+            archive_services.SOURCE_FIDELITY_SCHEMA_V2,
         )
 
     def test_summary_roles_require_input_digest_and_never_claim_semantics(self) -> None:

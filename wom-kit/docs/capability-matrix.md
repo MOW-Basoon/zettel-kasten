@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Reconcile partial migrations before reviewing individual staged copies.
-Version: v0.4.80 implementation and release scope
+Check the source again and flag specific differences in the summary before publishing a zet.
+Version: v0.4.81 implementation and release scope
 
-Status: v0.4.80 candidate — Reconcile partial migrations before staged cleanup. [Release scope](releases/v0.4.80.md).
+Status: v0.4.81 candidate — Review source evidence and summary differences before publishing. [Release scope](releases/v0.4.81.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04

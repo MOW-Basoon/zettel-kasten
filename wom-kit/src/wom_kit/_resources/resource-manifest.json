@@ -1,6 +1,6 @@
 {
   "schema": "wom-kit/package-resource-manifest/v0.1",
-  "version": "0.4.80",
+  "version": "0.4.81",
   "source_of_truth": "wom-kit source resource directories",
   "file_count": 180,
   "files": [
@@ -763,14 +763,14 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/capture-draft-and-publication.md",
       "packaged": "templates/ai-runtime/wom-archive/references/capture-draft-and-publication.md",
-      "bytes": 9920,
-      "sha256": "596412d4c62d00bc65e3457dfebfb6c4399a4e9f83b71ab5510e0df4e3d98c80"
+      "bytes": 10281,
+      "sha256": "a24325fa5f7036332b8aa52e2270b6822c272de20686ce52d119792956d69d1d"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/credentials-and-sessions.md",
       "packaged": "templates/ai-runtime/wom-archive/references/credentials-and-sessions.md",
-      "bytes": 7857,
-      "sha256": "415a604452470cc31b0b76dbead301064f94a9bed36fe726774859b366add52d"
+      "bytes": 9041,
+      "sha256": "ba8d04ad7c8c4345ad67da8f623399427249ab4551ca56b0df2eab1332d9220c"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/developer-letters.md",
@@ -1079,10 +1079,10 @@
       "sha256": "d619dc26af3216498c8392dfe838b0fe752d4bad9da998a58ca682d668fc510c"
     },
     {
-      "source": "docs/releases/v0.4.80.md",
-      "packaged": "release-notes/v0.4.80.md",
-      "bytes": 3323,
-      "sha256": "f0510001630e2c33f83331c77b0403829ff86872dfd4ae5c9c113e5bad69cd2c"
+      "source": "docs/releases/v0.4.81.md",
+      "packaged": "release-notes/v0.4.81.md",
+      "bytes": 2631,
+      "sha256": "12d0e390f24034ee488f1b4d2ad53b4d8291b35286a81708f9bbb254e3eb50d8"
     }
   ]
 }
