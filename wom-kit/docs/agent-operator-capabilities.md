@@ -1,6 +1,6 @@
 # Agent Operator Capabilities Manifest
 
-In v0.4.83, check the project update lock and recovery plan after an interrupted update. [Release scope](releases/v0.4.83.md).
+In v0.4.84, review registered managed and migration copies together before local cleanup. [Release scope](releases/v0.4.84.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and writer-session coverage gate
 
@@ -221,7 +221,7 @@ field remain `history_not_audited`. Inventory, shared capability availability,
 and command help consume the same content-free history. Current availability
 continues to be parser-derived; history does not grant execution authority.
 
-For the current v0.4.83 candidate parser, the inventory snapshot is:
+For the current v0.4.84 candidate parser, the inventory snapshot is:
 
 ```text
 canonical executable command paths: 312

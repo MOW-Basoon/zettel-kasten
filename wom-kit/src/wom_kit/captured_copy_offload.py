@@ -11,8 +11,11 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+import stat
 
 from . import activity_cleanup as activity
+from . import captured_copy_git as pair_git
+from . import captured_copy_selection as paired
 from . import archive_services as services
 from . import migration_offload as migration
 from . import object_storage_cleanup as cleanup
@@ -73,12 +76,13 @@ def _candidates(record):
             and item.get("remote_state") == "verified_match"]
 
 
-def _local_checks(root, scope, items):
+def _local_checks(root, scope, items, signed=None):
     folder = Path(scope["folder"])
     _require(activity._directory_state(folder) == scope["folder_state"], "migration_source_root_changed")
     inventory = migration.protect_local_references(root, {
         "folder": str(folder), "matches": items, "held": [],
     })
+    pair_git.reconsider(root, folder, signed, inventory)
     return {item["object_id"]: item["reason"] for item in inventory["held"]}
 
 
@@ -104,6 +108,35 @@ def _check_external(scope, item):
     _require(activity.file_state(path) == item["state"], "migration_local_copy_changed")
 
 
+def _local_copy(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "absent", 0
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+        return "unknown", None
+    return "present", info.st_size
+
+
+def _retained(details):
+    # Several migration paths can name the same object. Count the managed
+    # and staged files once per ID, and migration copies once per path.
+    summaries = {}
+    for kind in ("managed", "migration", "staged"):
+        sizes = {}
+        unknown = set()
+        for detail in details:
+            if not detail["hold"]:
+                continue
+            key = detail["migration_path"] if kind == "migration" else detail["object_id"]
+            if detail[kind] == "unknown":
+                unknown.add(key)
+            elif detail[kind] != "absent":
+                sizes[key] = detail[kind + "_bytes"]
+        summaries[kind] = {"count": len(sizes), "bytes": sum(sizes.values()), "unknown_count": len(unknown)}
+    return summaries
+
+
 def _preflight(root, record, progress):
     scope = record["scope"]
     inventory = record["inventory"]
@@ -112,7 +145,13 @@ def _preflight(root, record, progress):
     counts = Counter(item.get("object_id") for item in items)
     _, groups = preservation._read_manifest_groups(root, progress=progress)
     rows = {oid: records[0] for oid, records in groups.items() if len(records) == 1 and oid in counts}
-    holds = _local_checks(root, scope, candidates)
+    holds = _local_checks(root, scope, candidates, inventory.get("pair_git_evidence"))
+    if inventory.get("git_protection") and not inventory.get("pair_git_evidence"):
+        for item in candidates:
+            oid = item["object_id"]
+            if holds.get(oid) in (None, "migration_git_inventory_unavailable"):
+                holds[oid] = inventory.get("pair_git_denied", {}).get(
+                    pair_git._copy_id(item), "migration_git_inventory_unavailable")
     local_links = offload._managed_path_dependencies(root)
     captures = evidence.CaptureEvidence(root, rows) if candidates else None
     details, selected = [], {}
@@ -124,14 +163,15 @@ def _preflight(root, record, progress):
         reason = item.get("reason", "separate_migration_review_required")
         staged_state = "unknown"
         managed_state = "unknown"
+        managed_bytes = staged_bytes = None
         state = item.get("remote_state", "not_checked" if "reason" in item else "verified_match")
         try:
             if oid and row:
                 location = services.archive_internal_path(root, restore._logical_key(oid))
-                managed_state = "absent" if _absent(location) else "present"
+                managed_state, managed_bytes = _local_copy(location)
                 if (row.get("provenance") or {}).get("source") == "b4_local_objet_capture":
                     staged = _staged(root, row)
-                    staged_state = "absent" if _absent(staged) else "present"
+                    staged_state, staged_bytes = _local_copy(staged)
             if reason == "protected_provenance" and state != "verified_match":
                 reason = "remote_" + state
             if reason == "protected_provenance":
@@ -143,6 +183,8 @@ def _preflight(root, record, progress):
                     raise migration.MigrationOffloadError(
                         stream_hold_reason(staged) or "staged_copy_requires_separate_review")
                 _require(staged_state == "absent", "capture_path_unverified")
+                _require(managed_state != "absent", "managed_copy_restore_required")
+                _require(managed_state == "present", "managed_copy_unverified")
                 _require(oid not in local_links, "local_path_dependency")
                 if stream := stream_hold_reason(location):
                     raise migration.MigrationOffloadError(stream)
@@ -156,6 +198,7 @@ def _preflight(root, record, progress):
             reason = "migration_capture_evidence_unavailable"
         details.append({"object_id": oid, "migration_path": item["path"], "migration_bytes": item["size"],
                         "staged": staged_state, "managed": managed_state, "remote": state,
+                        "managed_bytes": managed_bytes, "staged_bytes": staged_bytes,
                         "hold": reason, "migration": "present_at_verification",
                         "restore_via": "object-storage-restore" if not reason else "keep_local",
                         "staged_restore_requires_managed": staged_state != "unknown",
@@ -203,12 +246,17 @@ def run(root, args, record, factory, *, progress=None, progress_hook=None):
         size = result["planned_local_bytes_freed"]
         result.update(dry_run=True, paired_copy_review=True, held_count=sum(held.values()),
                       held_reasons=dict(held), planned_migration_bytes=size, planned_managed_bytes=size,
+                      retained_copies=_retained(details), managed_copy_required_for_pair=True,
+                      migration_sizes_at_verification=True, stream_bytes_included=False,
                       planned_local_bytes_freed=2 * size, planned_copy_count=2 * result["planned_object_count"],
                       remote_delete_supported=False, private_plan_written=False,
                       fresh_full_read_bytes=size, fresh_full_read_count=result["planned_object_count"],
                       restore_destination="managed_object_path", external_path_recreated=False)
         if report:
-            _require(not Path(report).resolve().is_relative_to(Path(record["scope"]["folder"])),
+            destination = Path(report)
+            _require(":" not in destination.name
+                     and not any(part.rstrip(" .").casefold() == ".git" for part in destination.parts)
+                     and not destination.resolve().is_relative_to(Path(record["scope"]["folder"])),
                      "migration_scope_invalid")
             activity.write_private_plan({"root": root, "material": {
                 "plan_sha256": result["plan_sha256"], "items": details}}, report)
@@ -220,6 +268,13 @@ def run(root, args, record, factory, *, progress=None, progress_hook=None):
                 "Use the same --apply-migration selection and --include-managed with --approve, "
                 "--reviewed-by and --expected-manifest-sha256 set to this plan."
             ]
+        if held["managed_copy_restore_required"]:
+            result["next_safe_actions"].append(
+                "Restore missing managed copies with object-storage-restore first. Then repeat the paired preview.")
+        if any(reason.startswith("migration_git_") for reason in held):
+            result["next_safe_actions"].append(
+                "Keep Git metadata and both copies in place. Check the installed project and worktrees "
+                "and repeat --verify-migration --dry-run for a fresh Git review.")
         if held:
             result["next_safe_actions"].append(
                 "Keep held copies. Review --private-plan-output outside the archive. "
@@ -241,9 +296,11 @@ class PairWriter:
         self.freed = self.removed = 0
         self.selection, = {spec.pair["selection"] for spec in plan.specs}
         self.directory = migration._selection_directory(self.selection)
-        record = cleanup._load_signed(root, self.directory + "/selection.json")
-        _require(activity.digest(record) == self.selection
-                 and record.get("schema") == "wom-kit/migration-offload-verified/v1")
+        record = paired.load(root, self.selection)
+        self.receipts = paired.PairReceipts(root, record, self.directory)
+        self.signed = pair_git.writer_scope(root, Path(record["scope"]["folder"]),
+                                            record["inventory"].get("pair_git_evidence"))
+        _require(self.signed or not record["inventory"].get("git_protection"), "migration_git_inventory_unavailable")
         self.scope = scope = record["scope"]
         _require(scope["archive_id"] == plan.archive_id and scope["provider"] == plan.provider_kind
                  and scope["store"] == plan.store_ref)
@@ -263,7 +320,7 @@ class PairWriter:
 
     def _locations(self, spec):
         item = self.items[spec.object_id]
-        prefix = self.directory + "/paired-" + activity.digest([item, spec.pair])[7:]
+        prefix = activity.digest([item, spec.pair])
         return Path(item["path"]), prefix, {"selection": self.selection, "proof": spec.pair["proof"]}
 
     def validate_identity(self, spec, identity):
@@ -273,7 +330,7 @@ class PairWriter:
 
     def confirm(self, spec):
         path, prefix, expected = self._locations(spec)
-        _require(_absent(path) and cleanup._load_signed(self.root, prefix + "-done.json") == expected)
+        _require(_absent(path) and self.receipts.completed(prefix) == expected)
         _require(_absent(_staged(self.root, self.rows[spec.object_id])))
         cleanup.assert_remote_available(self.root, store_ref=self.scope["store"],
             remote_key=spec.remote_key, object_id=spec.object_id)
@@ -288,29 +345,31 @@ class PairWriter:
         _check_location(root, self.scope, item, row)
         _require(_absent(_staged(root, row)) and not stream_hold_reason(managed))
         _require(spec.pair["proof"] == _capture_proof(root, row, item, self.captures))
-        if not _absent(services.archive_internal_path(root, prefix + "-done.json")):
+        if self.receipts.completed(prefix) is not None:
             self.confirm(spec)
             return
         if _absent(path):
             raise migration.MigrationOffloadError("migration_pair_completion_unconfirmed")
         _check_external(self.scope, item)
-        _require(not _local_checks(root, self.scope, [item]))
         state = activity.file_state(managed)
         _require(state["sha256"] == spec.object_id[7:])
 
         def recheck():
             _require(activity._directory_state(source) == self.scope["folder_state"])
-            migration._revalidate_git_for_deletion(source, path, root=root)
+            check_git()
             _require(_absent(_staged(root, row)))
 
         self.validate_identity(spec, offload._file_identity(managed))
         with _retain({"path": str(managed), "state": state}):
-            recheck()
-            cleanup._save_signed(root, prefix + "-intent.json", receipt)
-            _delete_exact_approved_file(source, path, item["state"], expected_streams=[],
-                                        revalidate_deletion=recheck)
+            with pair_git.deletion_guard(root, source, item, self.signed) as check_git:
+                holds = _local_checks(root, self.scope, [item], self.signed)
+                _require(not holds, holds.get(spec.object_id))
+                self.receipts.save(prefix, "intent", receipt)
+                recheck()
+                _delete_exact_approved_file(source, path, item["state"], expected_streams=[],
+                                            revalidate_deletion=recheck)
             _require(_absent(path))
-            cleanup._save_signed(root, prefix + "-done.json", receipt)
+            self.receipts.save(prefix, "done", receipt)
             self.confirm(spec)
         self.freed += spec.size_bytes
         self.removed += 1

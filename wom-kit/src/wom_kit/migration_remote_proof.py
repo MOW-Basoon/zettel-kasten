@@ -31,7 +31,7 @@ class MigrationProofStore(ProofStore):
         base = activity._safe_path(control._local_state_root()).resolve(strict=True)
         token = hashlib.sha256(_canonical(binding)).hexdigest()
         path = base / "WOM" / "migration-byte-proofs" / self.scope_binding["archive_path_sha256"] / token[:2] / (token + ".bin")
-        if path.is_relative_to(self.project):
+        if path.is_relative_to(self.project) or path.is_relative_to(self.root.resolve(strict=True)):
             raise ValueError("migration_byte_proof_storage_inside_project")
         return base, path
 

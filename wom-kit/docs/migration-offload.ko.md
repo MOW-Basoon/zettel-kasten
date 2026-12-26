@@ -34,7 +34,18 @@ v0.4.70부터 이관 폴더와 아카이브가 같은 프로젝트 아래에 있
 ```powershell
 $connection = @('--endpoint-host', 'example.r2.cloudflarestorage.com', '--bucket', 'sample-private',
   '--access-key-id-ref', 'env:WOM_DEV_ACCESS', '--secret-access-key-ref', 'env:WOM_DEV_SECRET')
-$review = & $wom object-storage-offload $archive @scope @connection --verify-migration --dry-run --format json | ConvertFrom-Json
+# 장부 대조표는 보관소와 이관 폴더 밖에 있는 비공개 새 파일을 사용한다.
+$index = Join-Path $env:LOCALAPPDATA ("wom-review-" + [guid]::NewGuid() + ".json")
+$review = & $wom object-storage-offload $archive @scope @connection --verify-migration --dry-run --private-plan-output $index --format json | ConvertFrom-Json
+$review.remote_read_budget
+$review.paired_review
+$review.pair_git_review
+$review.next_safe_actions
+```
+
+승인 전 `proof_storage`와 `proof_storage_reason`을 확인한다. 원격 버전이 그대로일 때의 예상 본문 읽기량은 `expected_full_read_bytes_if_candidates_unchanged`다. 버전을 확인할 수 없으면 재시도를 제외하고 최대 `maximum_full_read_bytes`까지 읽을 수 있다. `object-storage-restore --verify-only`로 저장한 전체 검증 증거도 대상과 현재 버전이 일치해야 재사용한다. `selection_blocker`나 Git 확인 누락이 보이면 원격 확인만 필요한지 먼저 판단한다.
+
+```powershell
 $verified = & $wom object-storage-offload $archive @scope @connection --verify-migration --approve --reviewed-by person:operator --expected-manifest-sha256 $review.plan_sha256 --progress --format json | ConvertFrom-Json
 $verified.migration_folder
 $verified.managed_folder
@@ -42,7 +53,9 @@ $verified.managed_folder
 
 이 단계는 R2에서 바이트를 순서대로 읽어 전체 크기와 SHA-256을 확인한다. 중단되면 같은 입력으로 검증을 다시 시작한다. 이전에 검증한 내용과 R2의 현재 버전 표시가 일치하면 그 결과를 재사용할 수 있다. 전체 장부에서 고른 사본 목록과 사본별 정리 기록은 Windows 사용자 전용 저장소에 보관한다. WOM은 각 사본을 지우기 직전에 R2 상태를 다시 확인한다. 원격 누락·내용 불일치·키 충돌·로컬 경로 의존이 있는 항목은 보류 사유에 나온다. 누락된 키는 옛 장부와 현재 버킷에서 확인하고, 로컬 경로에만 연결된 자료는 zet의 오브제 연결을 먼저 확인한다.
 
-검증 결과에서 R2 내용이 일치한 사본 수(`remote_verified_count`)와 정리 승인에 포함할 수 있는 사본 수(`verified_count`)를 각각 확인한다. 한 파일이 R2와 일치해도 로컬 보호 여부가 불분명하면 전자는 1, 후자는 0이다. `selection_sha256`이 비어 있으면 현재 결과에서 정리할 사본이 없다.
+검증 결과에서 R2 내용이 일치한 사본 수(`remote_verified_count`)와 정리 승인에 포함할 수 있는 사본 수(`verified_count`)를 각각 확인한다. 한 파일이 R2와 일치해도 로컬 보호 여부가 불분명하면 전자는 1, 후자는 0이다. 정식 반입 자료는 `paired_selection_sha256`을 확인한다. 단독 후보가 0개여도 두 사본 검토가 가능하다. `paired_only`가 참이면 이관본만 지울 수 없다.
+
+`remote_io.retry_item_ranges`가 있으면 `retry_plan_sha256`이 같은 비공개 대조표에서 해당 번호(`item_number`, 양 끝 포함)의 ID를 찾는다. 크기가 같아도 ID로 구분한다. 각 실패 ID만 `--only`로 다시 검증하고 새 결과를 보관한다. 이후 전체를 다시 미리 보고 증거 재사용 가능 수를 확인한다. 증거 저장이 안 된 경우에는 단건 검토값으로 해당 건만 진행할 수 있다. 이전 전체 검토값은 자동으로 바뀌지 않는다.
 
 #### 정식 반입 자료 등록이 중단됐을 때
 
@@ -59,14 +72,24 @@ $adoption = @('object-storage-adopt-existing', $archive, '--formal-adoption',
 
 #### 대기본 정리 후 관리본과 이관본 함께 검토하기
 
-위의 원격 내용 확인을 실행한 뒤 같은 연결과 현재 저장소를 사용한다. 이전에 발급한 선택에서 보호 자료를 검사하지 않았다면 먼저 새로 검증한다. 아래 보고서는 경로와 ID가 포함되므로 보관소와 이관 폴더 밖의 비공개 새 파일에만 저장한다. 대기본, 관리본, 이관본의 상태와 보류 이유, 복원에 필요한 관리본을 확인한다.
+위의 원격 내용 확인을 실행한 뒤 같은 연결과 현재 저장소를 사용한다. `--review-git-copy`는 단독 검토용이다. 정식 반입 자료에는 이 옵션을 빼고 `--only` 또는 `--all-sessions`로 검증한다. 기존 선택에 보호 자료가 없다면 새로 검증한다. 아래 보고서는 경로와 ID가 포함되므로 보관소와 이관 폴더 밖의 비공개 새 파일에만 저장한다. 대기본, 관리본, 이관본의 상태와 보류 이유, 복원에 필요한 관리본을 확인한다.
 
 ```powershell
+if (-not $verified.paired_selection_sha256) { throw $verified.paired_selection_blocker }
+$privateReport = Join-Path $env:LOCALAPPDATA ("wom-pairs-" + [guid]::NewGuid() + ".json")
 $pair = @('object-storage-offload', $archive, '--store-ref', $current,
-  '--apply-migration', $verified.selection_sha256, '--include-managed', '--format', 'json')
+  '--apply-migration', $verified.paired_selection_sha256, '--include-managed', '--format', 'json')
 $plan = & $wom @pair @connection --dry-run --private-plan-output $privateReport | ConvertFrom-Json
 $plan
-# 복원 경로, 두 사본의 용량, 추가 읽기와 보류 사유를 검토한 뒤에만 실행한다.
+```
+
+관리본 실물이 있어야 한다. 이미 비웠다면 같은 ID를 `object-storage-restore --only`로 복원한 뒤 다시 미리 본다. 복원은 관리본 경로만 되살린다. `planned_managed_bytes`와 `planned_migration_bytes`는 각각 확보할 본문 용량이다. `retained_copies`는 보류한 관리본·이관본·대기본의 수와 본문 용량이다. 이관본은 검증 시점 기준이고 추가 스트림은 용량에 포함되지 않는다. `fresh_full_read_bytes`만큼 승인 후 다시 읽는다.
+
+비어 있는 상위 Git 표식은 설치 기록 또는 해당 경로를 포함하는 Git 작업트리와 추적 상태가 확인되어야 한다. 빈 표식이 아니거나 근거가 부족하면 해당 사본은 유지한다. `pair_git_review.gap_reasons`를 확인하고 프로젝트 설치와 작업트리를 점검한 뒤 새로 검증한다. Git 표식은 직접 수정하지 않는다. 검토표는 같은 Windows 사용자와 프로젝트에서만 다시 사용한다.
+
+```powershell
+# 두 사본을 함께 정리하기로 결정하고 승인 가능한 계획값이 있을 때만 실행한다.
+if (-not $plan.plan_sha256) { throw "승인 가능한 계획이 없습니다." }
 & $wom @pair @connection --approve --expected-manifest-sha256 $plan.plan_sha256 --reviewed-by person:operator --progress
 ```
 

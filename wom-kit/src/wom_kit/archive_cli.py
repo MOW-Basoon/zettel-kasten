@@ -19318,7 +19318,7 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
     if ((include_managed and (not getattr(args, "apply_migration", None)
                              or getattr(args, "prepare_migration_locations", False)
                              or getattr(args, "migration_location_report", None)))
-            or (getattr(args, "private_plan_output", None) and not (include_managed and args.dry_run))):
+            or (getattr(args, "private_plan_output", None) and not ((include_managed or verify_migration) and args.dry_run))):
         return _object_storage_offload_cli_error(args, "migration_scope_invalid")
     prepare_locations = bool(getattr(args, "prepare_migration_locations", False))
     location_report = getattr(args, "migration_location_report", None)
@@ -19627,6 +19627,16 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         return
     if report := result.get("git_scope_review"):
         _print_migration_git_scope(report)
+    if review := result.get("paired_review"):
+        print(f"Formal captures for paired review: {review['formal_copy_count']} files, "
+              f"{review['formal_copy_bytes']} bytes. Keep the managed copy. "
+              f"Private selection: {review['selection_storage'] or review['selection_blocker']}.")
+    if git := result.get("pair_git_review"):
+        print(f"Paired Git review: {git['eligible_count']} passed, {git['held_count']} held.")
+        for reason, count in sorted(git["held_reasons"].items()):
+            print(f"Paired Git hold: {reason} ({count})")
+        for reason, count in sorted(git["gap_reasons"].items()):
+            print(f"Paired Git evidence gap: {reason} ({count})")
     if batch := result.get("git_batch_review"):
         print(f"Current Git review: {batch['candidate_count']} migration copies checked, "
               f"{batch['eligible_count']} cleared locally, {batch['held_count']} held.")
@@ -19639,6 +19649,16 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         if budget := result.get("remote_read_budget"):
             print(f"Full reads before retries: up to {budget['unique_object_count']} unique objects, "
                   f"{budget['maximum_full_read_bytes']} bytes. Reuse requires a verified current version.")
+            if "proof_storage" in budget:
+                print(f"Proof storage: {budget['proof_storage']} ({budget['proof_storage_reason'] or 'strong ETag required'}).")
+                if budget["read_only_proof_count"]:
+                    print(f"Objects without writable proof storage: {budget['read_only_proof_count']} "
+                          f"({budget['read_only_proof_bytes']} bytes).")
+                print(f"Possible proofs: {budget['proof_candidate_count']}. If authenticated and unchanged, "
+                      f"read {budget['expected_full_read_bytes_if_candidates_unchanged']} bytes for "
+                      f"{budget['missing_proof_candidate_count']} objects with no matching proof file.")
+                if result.get("private_plan_written"):
+                    print("Private retry index written. Use only with this verification plan.")
         print(f"Migration folder awaiting remote verification: {folder['awaiting_remote_check_count']} files, "
               f"{folder['awaiting_remote_check_bytes']} bytes.")
         print(f"Held: {folder['held_count']} files, {folder['held_bytes']} bytes; "
@@ -19658,13 +19678,26 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
               f"{folder['remote_verified_bytes']} bytes.")
         for outcome, count in sorted(folder["remote_outcomes"].items()):
             print(f"R2 {outcome}: {count}")
+        metrics = result.get("remote_io", {})
+        if "proof_storage" in metrics:
+            print(f"Full GET bytes: {metrics['full_get_bytes']}. Current proofs reused: {metrics['proof_reuse_count']}. "
+                  f"New proofs saved: {metrics['proof_write_count']}. Skipped: {metrics['proof_write_skipped_count']}. "
+                  f"Missing strong validator: {metrics['proof_missing_strong_validator_count']}. "
+                  f"Write failures: {metrics['proof_write_failure_count']}.")
+        if metrics.get("retry_item_ranges"):
+            print(f"Read failures in private plan {metrics['retry_plan_sha256']} "
+                  f"(inclusive item numbers): {metrics['retry_item_ranges']}")
         print(f"Eligible for approved local cleanup: {folder['verified_count']} files, "
               f"{folder['verified_bytes']} bytes.")
         print(f"Local copies held: {folder['held_count']} files, {folder['held_bytes']} bytes.")
         for reason, count in sorted(folder["held_reasons"].items()):
             print(f"{reason}: {count}")
-        if result["selection_sha256"]:
+        if result["selection_sha256"] and not result.get("paired_only"):
             print(f"Verified selection SHA-256: {result['selection_sha256']}")
+        if selection := result.get("paired_selection_sha256"):
+            print(f"Paired selection SHA-256 for --include-managed: {selection}")
+        if blocker := result.get("paired_selection_blocker"):
+            print(f"Paired selection unavailable: {blocker}")
         print(f"Separate managed copies: {result['managed_folder']['separate_copy_count']} files, "
               f"{result['managed_folder']['separate_copy_bytes']} bytes. Selected from managed storage: 0.")
         for action in result["next_safe_actions"]:
@@ -19688,6 +19721,9 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         print(f"Managed copies: {result['planned_managed_bytes']} bytes. "
               f"Migration copies: {result['planned_migration_bytes']} bytes. "
               f"Held: {result['held_count']}.")
+        for kind, copies in result.get("retained_copies", {}).items():
+            print(f"Retained {kind}: {copies['count']} files, {copies['bytes']} body bytes, "
+                  f"{copies['unknown_count']} unknown.")
         for reason, count in sorted(result["held_reasons"].items()):
             print(f"{reason}: {count}")
     print(f"Object-storage offload {result.get('state') or 'blocked'}.")
@@ -43327,7 +43363,8 @@ def build_parser() -> argparse.ArgumentParser:
     object_storage_offload_parser.add_argument("--include-managed", action="store_true",
         help="With --apply-migration, review formal captured pairs for removal after a full remote read.")
     object_storage_offload_parser.add_argument("--private-plan-output", metavar="NEW_FILE",
-        help="Write a private per-copy report for --include-managed --dry-run outside the archive.")
+        help="With --dry-run, write a private --verify-migration retry index or --include-managed copy report "
+             "to a new file outside both folders. Keep it private.")
     object_storage_offload_parser.add_argument("--apply-migration", metavar="SELECTION_SHA256",
         help="Inspect or apply a signed, fully verified migration selection with the registered --store-ref. "
              "Use --approve with the same --expected-manifest-sha256 and reviewer to remove only the selected copies.")

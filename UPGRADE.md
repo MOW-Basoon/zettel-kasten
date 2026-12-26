@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.84 Review registered migration copies together
+
+Install in a fresh environment. Check for `archive 0.4.84`, preview the project update and follow the [review steps](wom-kit/docs/releases/v0.4.84.md). Keep the managed copy for paired review.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0484-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.84/wom_kit-0.4.84-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.83 Recover interrupted project updates safely
 
 Keep the existing lock. Use a separate installer and follow the [recovery steps](wom-kit/docs/releases/v0.4.83.md) before requesting a new update.

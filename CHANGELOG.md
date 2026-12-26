@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.84 - 2026-12-26
+
+- Review registered managed and migration copies together even when no standalone file qualifies. Check expected read volume, reuse current verification proofs and identify failed reads through a private index. Keep uncertain copies in place. See the [release notes](wom-kit/docs/releases/v0.4.84.md).
+
 ## v0.4.83 - 2026-12-26
 
 - Detect GitHub request limits before reserving an update. Recover a verified interruption before the first download, preserve the preparation files and report a failed update separately from a finished command. See the [release notes](wom-kit/docs/releases/v0.4.83.md).
