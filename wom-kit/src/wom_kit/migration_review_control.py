@@ -19,7 +19,7 @@ from . import object_storage_restore as restore
 from .exact_operation_manifest import _read_plain_file
 
 _MAX_CONTROL = 1024 * 1024
-_PAIR_CONTROLS = {"paired-selection", "paired-intent", "paired-done"}
+_PAIR_CONTROLS = {"paired-selection", "paired-intent", "paired-done", "paired-origin"}
 _BATCH_CONTROLS = {"batch-selection", "batch-intent", "batch-done", "location-report"}
 _STAGED_CONTROLS = {"staged-selection", "staged-approval", "staged-intent", "staged-done", "staged-result",
                     "staged-restored", "staged-operation", "staged-recovered"}

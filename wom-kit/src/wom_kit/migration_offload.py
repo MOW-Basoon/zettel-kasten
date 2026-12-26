@@ -598,10 +598,17 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
     # names for the same object. Apply still verifies each copy before removal.
     batch_reads = {}
     verified_bytes = duplicate_count = duplicate_bytes = 0
-    for index, item in enumerate(candidates, 1):
+    from .migration_progress import RemoteProgress
+    report = RemoteProgress(progress, candidates) if progress else None
+    verifier.read_progress = report
+
+    def pulse():
         heartbeat()
-        if progress and (index == 1 or index % 100 == 0):
-            progress("migration-verification", "checking remote files", index - 1, len(candidates))
+        if report:
+            report.heartbeat()
+
+    for item in candidates:
+        pulse()
         try:
             cleanup.assert_remote_available(root, store_ref=store_ref, remote_key=item["remote_key"],
                                             object_id=item["object_id"], key_provider=key_provider)
@@ -612,7 +619,7 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
             state = batch_reads.get(key)
             if state is None:
                 evidence = verifier.verify(key=item["remote_key"], object_id=item["object_id"], size=item["size"],
-                                           heartbeat=heartbeat, require_current=True)
+                                           heartbeat=pulse, require_current=True)
                 state = evidence["state"]
                 if evidence.get("method") == "whole_get" and not evidence["proof"]["etag"]:
                     missing_validator += 1
@@ -630,8 +637,10 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
             verified.append(item)
         else:
             held.append({**item, "reason": reason, "remote_state": state})
-    if progress:
-        progress("migration-verification", "done checking remote files", len(candidates), len(candidates))
+        if report:
+            report.advance(item["size"] if state == "verified_match" else 0)
+    if report:
+        report.finish()
     if io_metrics is not None:
         io_metrics.update(verifier.metrics(), duplicate_lookup_count=duplicate_count, duplicate_lookup_bytes=duplicate_bytes,
                           proof_storage=proofs.storage, proof_storage_reason=proofs.reason,
@@ -885,9 +894,14 @@ def cleanup_selection(root, args, factory, *, progress=None, progress_hook=None)
         raise MigrationOffloadError("migration_selection_invalid")
     scope, inventory = record["scope"], record["inventory"]
     remote = {"service": "s3", "endpoint_host": args.endpoint_host, "bucket": args.bucket, "region": args.region or "auto"}
+    # Only the read-only inspector can work from the signed local selection
+    # without connection arguments. Keep the full binding on every write.
+    local_inspection = (getattr(args, "inspect_pair_outcome", None) is not None
+                        and getattr(args, "include_managed", False) and args.dry_run and not args.approve)
     if (scope["archive_id"] != services.read_archive_id(root) or scope["store"] != args.store_ref
-            or scope["provider"] != args.provider_kind or scope["remote"] != remote
-            or scope["credential_refs"] != [args.access_key_id_ref, args.secret_access_key_ref]):
+            or scope["provider"] != args.provider_kind
+            or (not local_inspection and (scope["remote"] != remote
+                or scope["credential_refs"] != [args.access_key_id_ref, args.secret_access_key_ref]))):
         raise MigrationOffloadError("migration_selection_scope_changed")
     if getattr(args, "include_managed", False):
         from .captured_copy_offload import run

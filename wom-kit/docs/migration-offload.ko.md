@@ -328,3 +328,26 @@ if ($managed.planned_object_count -eq 1 -and $managed.plan_sha256) {
   & $wom object-storage-offload $archive --only $oid --store-ref $current @connection --approve --reviewed-by person:operator --expected-manifest-sha256 $managed.plan_sha256 --format text
 }
 ```
+
+## 두 사본 정리가 멈추면 먼저 확인하세요
+
+WOM이 현재 실행의 진행 기록을 쓰는 순간 Git 변경으로 판단해 멈출 수 있던 문제를 고쳤습니다. Git 잠금이나 확인할 수 없는 변경이 생기면 계속 멈춥니다. 아래 명령에는 당시의 두 사본 선택값과 **정리 미리보기**의 계획값을 넣으세요. 원격 저장소에 접속하거나 파일을 지우지 않고 관리본과 이관본을 영수증과 대조합니다.
+
+```powershell
+$archive = Read-Host "Archive root"
+$store = Read-Host "Registered store reference"
+$selection = Read-Host "paired_selection_sha256"
+$plan = Read-Host "Original paired cleanup plan_sha256"
+& $wom object-storage-offload $archive --store-ref $store --apply-migration $selection --include-managed --dry-run --inspect-pair-outcome $plan --format json
+```
+
+종료 기록이 있어도 두 벌이 모두 정리됐다는 뜻은 아닙니다. `paired_copy_outcome`에서 건수와 용량을 따로 보세요. 한 벌만 남았거나 영수증과 장부가 맞지 않으면 재실행을 멈추고 현 상태를 보존하세요. 두 벌 모두 남았고 중단 원인이 해소됐으면 새 미리보기에서 범위를 확인하고 다시 승인하세요.
+
+Windows 출처 정보 복원 시험은 별도 미리보기에서만 선택하세요. 사본별 출처 정보를 현재 Windows 사용자용으로 암호화해 보관하고 임시 파일에서 본문과 출처 정보를 대조합니다. 시험이 성공해도 해당 사본의 정리는 계속 보류합니다. 초안이 경로를 쓰는 경우 두 가지 보류 사유를 함께 확인하세요.
+
+출처 정보 확인은 위의 결과 조회와 나눠 실행한다. 검증에 사용했던 같은 연결 설정(`@connection`)을 사용한다. 비공개 대조표는 아직 없는 파일을 지정하고 개인용으로 보관한다. 각 파일이 원래 있던 위치와 대기본까지 함께 확인한다. 결과의 `windows_origin_review`에서 보존 시험 완료 여부와 초안 연결을 확인한다.
+
+```powershell
+$privateReport = Read-Host "New private report file"
+& $wom object-storage-offload $archive --store-ref $store --apply-migration $selection @connection --include-managed --dry-run --preserve-windows-origin --private-plan-output $privateReport --format json
+```

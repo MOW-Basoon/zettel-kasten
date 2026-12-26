@@ -82,6 +82,11 @@ def previous_release_policy(tag: str, commit: str, raw: bytes) -> dict | None:
     the released commit and the policy bytes, then verify the supply digest
     and the target version using the same reader as a normal installation.
     """
+    if (tag == "v0.4.85"
+            and commit == "59799e68946920c2bb5e8bdba2bd88a21f91e06c"
+            and hashlib.sha256(raw).hexdigest()
+            == "4c365ac46dc5ef38530c7a883626ad42abc23415597741563a44dcc0936b8a20"):
+        return json.loads(raw)
     if (tag == "v0.4.84"
             and commit == "b2caa71e5d017a317c4c0df1a7a5729f52bcad32"
             and hashlib.sha256(raw).hexdigest()

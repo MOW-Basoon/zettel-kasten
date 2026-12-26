@@ -137,7 +137,7 @@ def _retained(details):
     return summaries
 
 
-def _preflight(root, record, progress):
+def _preflight(root, record, progress, *, origins=None, selection=None):
     scope = record["scope"]
     inventory = record["inventory"]
     candidates = _candidates(record)
@@ -164,6 +164,7 @@ def _preflight(root, record, progress):
         staged_state = "unknown"
         managed_state = "unknown"
         managed_bytes = staged_bytes = None
+        location = staged = None
         state = item.get("remote_state", "not_checked" if "reason" in item else "verified_match")
         try:
             if oid and row:
@@ -203,14 +204,26 @@ def _preflight(root, record, progress):
                         "restore_via": "object-storage-restore" if not reason else "keep_local",
                         "staged_restore_requires_managed": staged_state != "unknown",
                         "external_path_recreated": False})
+        if origins is not None:
+            origins.observe(details[-1], item, row, location, staged)
     if progress:
         progress("migration-capture-review", "done checking local copies", len(items), len(items))
+    if origins is not None and origins.requested:
+        def origin_proof(item, row):
+            nonlocal captures
+            _require(row and counts[item["object_id"]] == 1)
+            _check_location(root, scope, item, row)
+            if captures is None:
+                captures = evidence.CaptureEvidence(root, rows)
+            return _capture_proof(root, row, item, captures)
+
+        origins.preserve(root, selection, scope, origin_proof, progress)
     return selected, details
 
 
-def prepare(root, record, selection, *, progress=None):
+def prepare(root, record, selection, *, progress=None, origins=None):
     scope = record["scope"]
-    selected, details = _preflight(root, record, progress)
+    selected, details = _preflight(root, record, progress, origins=origins, selection=selection)
     if not selected:
         return None, details
     plan = offload.plan_object_storage_offload(root, provider_kind=scope["provider"], store_ref=scope["store"],
@@ -235,9 +248,29 @@ def prepare(root, record, selection, *, progress=None):
 def run(root, args, record, factory, *, progress=None, progress_hook=None):
     _require(not any(record["inventory"].get(k) for k in ("single_copy_evidence", "batch_git_evidence")),
              "migration_scope_invalid")
-    plan, details = prepare(root, record, args.apply_migration, progress=progress)
-    held = Counter(item["hold"] for item in details if item["hold"])
+    from . import captured_copy_outcome as outcome
+    if getattr(args, "inspect_pair_outcome", None) is not None:
+        _require(args.dry_run and not args.approve, "migration_scope_invalid")
+        return outcome.inspect(root, args, record, progress=progress)
     report = getattr(args, "private_plan_output", None)
+    preserve_origin = getattr(args, "preserve_windows_origin", False)
+    origins = None
+    if preserve_origin:
+        import os
+        _require(os.name == "nt" and args.dry_run and not args.approve and report,
+                 "migration_scope_invalid")
+        destination = Path(report)
+        _require(not os.path.lexists(destination) and ":" not in destination.name
+                 and not any(part.rstrip(" .").casefold() == ".git" for part in destination.parts)
+                 and not destination.resolve().is_relative_to(root.resolve())
+                 and not destination.resolve().is_relative_to(Path(record["scope"]["folder"])),
+                 "migration_scope_invalid")
+        activity._safe_path(destination.parent)
+    if args.dry_run:
+        from .captured_copy_origin import OriginReview
+        origins = OriginReview(preserve_origin)
+    plan, details = prepare(root, record, args.apply_migration, progress=progress, origins=origins)
+    held = Counter(item["hold"] for item in details if item["hold"])
     if args.dry_run:
         result = plan.public_document() if plan else {
             "ok": True, "state": "no_offload_targets", "plan_sha256": None,
@@ -279,13 +312,27 @@ def run(root, args, record, factory, *, progress=None, progress_hook=None):
             result["next_safe_actions"].append(
                 "Keep held copies. Review --private-plan-output outside the archive. "
                 "Use durable objet links and check the revised draft before a new review. Preserve Windows streams.")
+        origins.summarize(result)
         return result
     _require(plan and plan.approveable and plan.manifest.manifest_sha256 == args.expected_manifest_sha256,
              "object_storage_offload_plan_changed")
     reviewer = services.safe_project_intake_actor_id(args.reviewed_by)
     _require(reviewer, "migration_selection_approval_required")
-    return offload.execute_object_storage_offload(
-        plan, reviewer_claim=reviewer, transport_factory=factory, progress_hook=progress_hook)
+    with pair_git.operation(progress) as review:
+        try:
+            result = offload.execute_object_storage_offload(
+                plan, reviewer_claim=reviewer, transport_factory=factory, progress_hook=progress_hook)
+        except Exception as error:
+            # Keep the workflow's original failure and effects classification.
+            # An interrupted writer can leave exactly one copy of a pair.
+            if getattr(error, "cause_stage", None) == "domain_writer" or review.failure:
+                error.paired_observation = outcome.after_failure(plan, record, review.failure)
+            raise
+        # An acknowledged cooperative cancellation has its own authenticated
+        # checkpoint workflow. Never replace its explicit resume instructions.
+        if not result.get("ok") and result.get("state") != "cancelled_at_checkpoint":
+            result.update(outcome.after_failure(plan, record, review.failure))
+        return result
 
 
 class PairWriter:

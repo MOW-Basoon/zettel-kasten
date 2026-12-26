@@ -1433,6 +1433,8 @@ def _make_stage_progress_callback(
             return False
         if detail == "verbose":
             return True
+        if stage == "migration-verification" and message.startswith("heartbeat"):
+            return True
         if stage == "edge-receipt-source-load-detail":
             return False
         start_message = message == "start" or message.startswith("start ")
@@ -1500,7 +1502,9 @@ def _make_stage_progress_callback(
                     eta_text = f"{eta:.1f}s"
         sizes = {}
         if stage.startswith("migration") and current is not None and total:
-            from .migration_progress import ByteProgress
+            from .migration_progress import ByteProgress, RemoteMessage
+            if isinstance(message, RemoteMessage):
+                sizes = message.fields
             if isinstance(message, ByteProgress):
                 eta_text = message.eta(current, total, stage_elapsed)
                 sizes = {"checked_bytes": message.checked_bytes, "total_bytes": message.total_bytes}
@@ -19284,6 +19288,9 @@ def _object_storage_offload_cli_error(args: argparse.Namespace, reason_code: str
              "For migrated files, preview object-storage-offload with --migration-root, --migration-ledger, "
              "--migration-key-map and --registered-store-ref. Keep --store-ref set to the historical upload label."]
             if reason_code == "object_storage_offload_setup_evidence_missing" else
+            ["기존 정리 범위를 확인하지 못했습니다. 작업 기록과 영수증을 보존하고 개발진에게 확인을 요청하세요. "
+             "삭제나 승인을 반복하지 마세요."]
+            if reason_code == "migration_pair_scope_unverified" else
             ["Repeat --verify-migration from the original folder and compare the new held counts before approving."]
             if reason_code.startswith("migration_adoption_") else
             ["Use --apply-migration with the original parent selection and --prepare-migration-locations --dry-run. "
@@ -19326,6 +19333,15 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
                         ("migration_root", "migration_ledger", "migration_key_map", "registered_store_ref")]
     verify_migration = bool(getattr(args, "verify_migration", False))
     include_managed = getattr(args, "include_managed", False)
+    inspection = getattr(args, "inspect_pair_outcome", None)
+    preserve_origin = getattr(args, "preserve_windows_origin", False)
+    if inspection is not None or preserve_origin:
+        if (not include_managed or not args.dry_run or args.approve
+                or getattr(args, "expected_manifest_sha256", None) is not None
+                or (inspection is not None and (preserve_origin or getattr(args, "private_plan_output", None)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", inspection)))
+                or (preserve_origin and not getattr(args, "private_plan_output", None))):
+            return _object_storage_offload_cli_error(args, "migration_scope_invalid")
     if ((include_managed and (not getattr(args, "apply_migration", None)
                              or getattr(args, "prepare_migration_locations", False)
                              or getattr(args, "migration_location_report", None)))
@@ -19358,7 +19374,7 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
                  "resume_execution_sha256", "resume_approval_id", "min_age_days", "min_size_bytes", "max_objects"))):
             return _object_storage_offload_cli_error(args, "migration_scope_invalid")
         try:
-            factory = _object_storage_live_transport_factory(args,
+            factory = None if inspection is not None else _object_storage_live_transport_factory(args,
                 invalid=lambda: migration_offload.MigrationOffloadError("migration_connection_invalid"),
                 unavailable=lambda: migration_offload.MigrationOffloadError("migration_credentials_unavailable"))
             progress, exact_progress = _object_storage_restore_progress_hooks(args)
@@ -19373,17 +19389,22 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
                 migration_offload.activity.ActivityCleanupError, migration_offload.cleanup.ObjectStorageCleanupError,
                 object_storage_offload.ObjectStorageOffloadError, object_storage_adoption.ObjectStorageAdoptionError,
                 object_storage_restore.ObjectStorageRestoreError, object_storage_preservation.ObjectStoragePreservationError) as error:
-            return _object_storage_offload_cli_error(args, getattr(error, "code", "migration_cleanup_failed"),
+            result = _object_storage_offload_cli_error(args, getattr(error, "code", "migration_cleanup_failed"),
                 effects_state="unknown" if args.approve and not getattr(error, "git_report", None) else "none",
                 git_report=getattr(error, "git_report", None),
                 cause={"cause_code": error.cause_code, "cause_stage": error.cause_stage}
                 if isinstance(error, ExactHumanApprovalWorkflowError) and error.cause_code else None)
+            if include_managed and isinstance(result, dict):
+                from .captured_copy_outcome import attach_failure
+                return attach_failure(result, error)
+            return result
     if any(migration_inputs) or verify_migration:
         from . import activity_cleanup, migration_offload
         if (not all(migration_inputs) or (args.approve and not verify_migration) or bool(args.only) == bool(args.all_sessions)
                 or any(getattr(args, key, None) for key in ("object_list", "captured_by_session", "this_session",
                        "resume_execution_sha256", "resume_approval_id", "min_age_days", "min_size_bytes", "max_objects"))):
             return _object_storage_offload_cli_error(args, "migration_scope_invalid")
+        progress = None
         try:
             progress, _ = _object_storage_restore_progress_hooks(args)
             inventory = migration_offload.match_inventory(args.archive_root, folder=args.migration_root,
@@ -19405,6 +19426,9 @@ def command_object_storage_offload_result(args: argparse.Namespace) -> dict[str,
             return _object_storage_offload_cli_error(args, "migration_inventory_unavailable")
         except (ExactHumanApprovalError, ExactHumanApprovalWindowsError, ExactHumanApprovalWorkflowError) as error:
             return _object_storage_offload_cli_error(args, error.code)
+        finally:
+            if close := getattr(progress, "close", None):
+                close()
         return migration_offload.local_preview(inventory)
     reviewer = str(getattr(args, "reviewed_by", None) or "").strip()
     expected_manifest_sha256 = str(getattr(args, "expected_manifest_sha256", None) or "").strip().lower()
@@ -19583,6 +19607,19 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
     if output_format == "json":
         print_json(result)
         return
+    if result.get("paired_copy_outcome"):
+        from .captured_copy_outcome import print_summary
+        print_summary(result)
+        if result.get("state") == "paired_copy_inspected":
+            for action in result.get("next_safe_actions", []):
+                print(action)
+            return
+    if origin := result.get("windows_origin_review"):
+        print(f"Windows 출처 정보가 있는 대상 {origin['origin_object_count']}개 중 "
+              f"초안도 참조하는 대상 {origin['draft_and_origin_count']}개, "
+              f"복원 시험 확인 {origin['verified_object_count']}개입니다. 해당 사본은 계속 보존합니다.")
+        if origin.get("incomplete_object_count"):
+            print(f"부가 정보를 확인하거나 복원하지 못한 대상이 {origin['incomplete_object_count']}개 있습니다.")
     if summary := result.get("cleanup_summary"):
         print(f"PC {summary['completed_copy_count']:,}개 정리 완료 / {summary['remaining_copy_count']:,}개 남음 "
               f"(준비 중 {summary['preparation_held_count']:,}개 + 삭제 직전 {summary['cleanup_held_count']:,}개)")
@@ -36673,6 +36710,9 @@ def _run_storage_command(args, execute, printer):
             print(f"Blocked: {code}", file=sys.stderr)
         if report := result.get("git_scope_review"):
             _print_migration_git_scope(report, stream=sys.stderr)
+        if result.get("paired_copy_outcome") or result.get("git_check_phase"):
+            from .captured_copy_outcome import print_summary
+            print_summary(result, stream=sys.stderr)
         if result.get("cause_code"):
             print(f"Cause: {result['cause_code']} (stage {result.get('cause_stage') or 'unknown'})", file=sys.stderr)
         if result.get("operation_ref"):
@@ -43373,6 +43413,12 @@ def build_parser() -> argparse.ArgumentParser:
              "Save a cleanup selection only where private storage is safe. Requires current connection and credential references.")
     object_storage_offload_parser.add_argument("--include-managed", action="store_true",
         help="With --apply-migration, review formal captured pairs for removal after a full remote read.")
+    object_storage_offload_parser.add_argument("--inspect-pair-outcome", metavar="PLAN_SHA256",
+        help="With --apply-migration --include-managed --dry-run, check both local copies, receipts and "
+             "the manifest against a previous plan. Does not authorize or repeat removal.")
+    object_storage_offload_parser.add_argument("--preserve-windows-origin", action="store_true",
+        help="With --apply-migration --include-managed --dry-run --private-plan-output, separately preserve "
+             "and test Windows origin information. The affected copies remain on hold.")
     object_storage_offload_parser.add_argument("--private-plan-output", metavar="NEW_FILE",
         help="With --dry-run, write a private --verify-migration retry index or --include-managed copy report "
              "to a new file outside both folders. Keep it private.")

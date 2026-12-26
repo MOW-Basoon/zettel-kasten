@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.86 - 2026-12-26
+
+- Keep paired cleanup running when the active progress log is flushed. Explain Git stops, check interrupted pairs against receipts without deleting anything, and report progress during long reads. Windows users can test restoring protected origin information to a temporary copy. See the [release notes](wom-kit/docs/releases/v0.4.86.md).
+
 ## v0.4.85 - 2026-12-26
 
 - Reduce repeated work at startup, during diagnostics and when Windows reads indexes or verifies an installed runtime. Recheck individual storage entries without repeatedly decoding unchanged unrelated lines. Review independent repositories together and recheck their state before using the results. See the [release notes](wom-kit/docs/releases/v0.4.85.md).

@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Start commands faster and reduce repeated file work during verification.
-Version: v0.4.85 implementation and release scope
+Check interrupted paired cleanup and preserve Windows origin information.
+Version: v0.4.86 implementation and release scope
 
-Status: v0.4.85 candidate — Spend less time waiting for archive commands. [Release scope](releases/v0.4.85.md).
+Status: v0.4.86 candidate — Verify both copies after interrupted cleanup. [Release scope](releases/v0.4.86.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04

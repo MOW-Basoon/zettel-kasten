@@ -702,6 +702,11 @@ def _safe_domain_projection(
         return _safe_staged_cleanup_domain_projection(payload)
     if command == "activity-cleanup":
         return _safe_activity_cleanup_domain_projection(payload)
+    if command == "object-storage-offload" and (
+        "paired_copy_outcome" in payload or payload.get("cause_code") == "migration_git_review_evidence_changed"
+    ):
+        from .captured_copy_outcome import domain_projection
+        return domain_projection(payload)
     if command != "project-version-update":
         return None
     raw_status = payload.get("status")
@@ -3466,7 +3471,7 @@ def _project_update_completed_next_actions(
             return [
                 "Preparation was cancelled without updating the project or granting approval",
                 "After resolving the original blocker, review a fresh preview before giving separate approval",
-                "Run archive project-version-update <project-or-archive-root> --target v0.4.85 --dry-run --format json",
+                "Run archive project-version-update <project-or-archive-root> --target v0.4.86 --dry-run --format json",
             ]
         if state == "locked_preparation_candidate":
             return [
@@ -3604,6 +3609,9 @@ def _staged_cleanup_completed_next_actions(
 
 
 def _completed_result_next_actions(domain: object) -> list[str] | None:
+    if type(domain) is dict and domain.get("command") == "object-storage-offload":
+        from .captured_copy_outcome import recovery_actions
+        return recovery_actions(domain)
     return (
         _project_update_completed_next_actions(domain)
         or _staged_cleanup_completed_next_actions(domain)
@@ -3988,6 +3996,10 @@ def recovery_plan(
                 "Read the complete capture result, cause_code, cause_stage and per-item effects before deciding what remains.",
                 "Keep the completed source-intake result. Run objet-capture-batch --dry-run with the same --source-intake-execution-sha256 to reconcile preserved objects; do not copy the originals again.",
             ]
+        elif kind == "object_storage_offload" and (
+            paired_actions := _completed_result_next_actions((result.get("result") or {}).get("domain"))
+        ):
+            actions = paired_actions
         elif kind == "activity_cleanup":
             # v0.4.58 (letter 180): this fell through to the index-health text.
             actions = _activity_cleanup_completed_next_actions(
@@ -4020,6 +4032,9 @@ def recovery_plan(
             actions.append(
                 "Run a fresh archive index-health <archive-root> --dry-run --progress --format json; treat committed SQLite truth as authoritative over missing terminal output."
             )
+        elif kind == "object_storage_offload":
+            from .captured_copy_outcome import unconfirmed_scope_actions
+            actions.extend(unconfirmed_scope_actions())
         elif kind == "objet_capture_batch":
             actions.append(
                 "Keep the prepared source-intake result and authenticated capture receipts. Reconcile with objet-capture-batch --dry-run using the same --source-intake-execution-sha256; missing terminal output does not prove zero writes."

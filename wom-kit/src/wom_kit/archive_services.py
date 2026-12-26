@@ -148119,6 +148119,8 @@ def _object_storage_bounded_control_body(handle: Any, *, max_bytes: int = OBJECT
 def _object_storage_stream_response_digest(handle: Any) -> tuple[str, int]:
     """Consume a verification body with O(1) memory and return scalar evidence."""
 
+    from .migration_progress import read_observer
+    observer = read_observer()
     digest = hashlib.sha256()
     size = 0
     while True:
@@ -148131,6 +148133,8 @@ def _object_storage_stream_response_digest(handle: Any) -> tuple[str, int]:
             raise OSError("object-storage response exceeded requested chunk")
         digest.update(chunk)
         size += len(chunk)
+        if observer:
+            observer.chunk(len(chunk))
     return digest.hexdigest(), size
 
 
