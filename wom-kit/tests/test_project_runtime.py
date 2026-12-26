@@ -296,7 +296,7 @@ class ProjectRuntimeTests(unittest.TestCase):
             "wom-kit/project-runtime-supply-lock-v*.json text eol=lf",
             attributes.splitlines(),
         )
-        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.82.json").read_bytes()
+        raw = (KIT_ROOT / "project-runtime-supply-lock-v0.4.83.json").read_bytes()
         policy = project_runtime.project_runtime_policy_document(
             (KIT_ROOT / "project-runtime-policy.json").read_bytes()
         )
@@ -304,21 +304,21 @@ class ProjectRuntimeTests(unittest.TestCase):
         assert policy is not None
         self.assertEqual(
             policy["supply_lock"],
-            "wom-kit/project-runtime-supply-lock-v0.4.82.json",
+            "wom-kit/project-runtime-supply-lock-v0.4.83.json",
         )
         self.assertEqual(
             policy["supply_lock_sha256"],
-            "sha256:1f3733762c202a0277cff61478bdd6d6f3d1e64356ec63dff91f917297dce316",
+            "sha256:2b62749070fc8325f7c828d9afea54f08449b5fe110a76119967da832a144b30",
         )
         supply = project_runtime.project_runtime_supply_lock(
             raw,
-            expected_target="v0.4.82",
+            expected_target="v0.4.83",
         )
         self.assertIsNotNone(supply)
         assert supply is not None
         self.assertEqual(
             supply.sha256,
-            "1f3733762c202a0277cff61478bdd6d6f3d1e64356ec63dff91f917297dce316",
+            "2b62749070fc8325f7c828d9afea54f08449b5fe110a76119967da832a144b30",
         )
         self.assertEqual(
             [(item.distribution, item.version, item.size_bytes, item.sha256) for item in supply.artifacts],
@@ -555,6 +555,66 @@ class ProjectRuntimeTests(unittest.TestCase):
         with patch.object(origin.urllib.request, "urlopen", side_effect=OSError):
             self.assertIsNone(origin.official_wheel_match(url))
             self.assertIsNotNone(origin.official_wheel_match(url.replace("example-owner", "mow-coding")))
+
+    def test_historical_release_preflight_resolves_only_once_and_checks_each_redirect(self) -> None:
+        origin = project_runtime.release_origin
+        origin._current_repository.cache_clear()
+        self.addCleanup(origin._current_repository.cache_clear)
+        url = ("https://github.com/mow-coding/zettel-kasten/releases/download/"
+               "v0.4.3/wom_kit-0.4.3-py3-none-any.whl")
+        direct = {"url": url, "archive_info": {"hashes": {"sha256": "a" * 64}}}
+        with (
+            patch.object(project_runtime.importlib.metadata, "distribution") as distribution,
+            patch.object(origin.urllib.request, "urlopen") as lookup,
+        ):
+            distribution.return_value.version = "0.4.3"
+            distribution.return_value.read_text.return_value = json.dumps(direct)
+            self.assertIsNotNone(project_runtime.bootstrap_wheel_for_target("0.4.3")[0])
+            lookup.assert_not_called()
+            response = lookup.return_value.__enter__.return_value
+            response.geturl.return_value = origin.REPOSITORY_URL
+            response.read.return_value = json.dumps(
+                {"id": origin.REPOSITORY_ID, "full_name": "example-owner/zettel-kasten"}
+            ).encode()
+            wheel, report = project_runtime.bootstrap_wheel_for_target("0.4.3", preflight_repository=True)
+            self.assertTrue(report["available"])
+            self.assertEqual(wheel.url, url)
+            lookup.assert_called_once()
+            request = lookup.call_args.args[0]
+            self.assertEqual(request.full_url, origin.REPOSITORY_URL)
+            self.assertFalse(request.has_header("Authorization"))
+            current = url.replace("/mow-coding/", "/example-owner/")
+            self.assertTrue(origin.repository_move(url, current))
+            self.assertFalse(origin.repository_move(url, current.replace("example-owner", "another-owner")))
+            self.assertFalse(origin.repository_move(url, current.replace("0.4.3", "0.4.4")))
+            self.assertFalse(origin.repository_move(url, current + "?extra"))
+            self.assertFalse(origin.repository_move(current, url))
+            self.assertEqual(lookup.call_count, 1)
+
+    def test_historical_preflight_refuses_unknown_repository_and_rechecks_after_limit(self) -> None:
+        origin = project_runtime.release_origin
+        origin._current_repository.cache_clear()
+        self.addCleanup(origin._current_repository.cache_clear)
+        url = ("https://github.com/mow-coding/zettel-kasten/releases/download/"
+               "v0.4.3/wom_kit-0.4.3-py3-none-any.whl")
+        with patch.object(origin.urllib.request, "urlopen") as lookup:
+            for status in (403, 429):
+                body = io.BytesIO(b"PRIVATE")
+                lookup.side_effect = urllib.error.HTTPError(
+                    origin.REPOSITORY_URL, status, "PRIVATE", {"X-RateLimit-Remaining": "0"}, body)
+                with self.assertRaises(origin.RepositoryIdentityRateLimited):
+                    origin.resolve_official_wheel(url, preflight_repository=True)
+                self.assertTrue(body.closed)
+            lookup.side_effect = None
+            response = lookup.return_value.__enter__.return_value
+            response.geturl.return_value = origin.REPOSITORY_URL
+            for number, accepted in ((0, False), (origin.REPOSITORY_ID, True)):
+                response.read.return_value = json.dumps(
+                    {"id": number, "full_name": "example-owner/zettel-kasten"}
+                ).encode()
+                match = origin.resolve_official_wheel(url, preflight_repository=True)
+                self.assertEqual(match is not None, accepted)
+            self.assertEqual(lookup.call_count, 4)
 
     def test_repository_throttling_is_specific_private_and_recoverable(self) -> None:
         origin = project_runtime.release_origin

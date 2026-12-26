@@ -171,10 +171,15 @@ class OutcomeUnknownCauseTests(unittest.TestCase):
         self.assertTrue(inventory["terminal_display_pending_present"])
         self.assertEqual(inventory["runtime_cleanup_sidecar_count"], 1)
         self.assertNotIn("secret-name", json.dumps(result))
-        self.assertIn("--affirm-external-writers-quiescent", result["next_safe_actions"][1])
+        self.assertTrue(result["observed_version_update_lock_present"])
+        self.assertEqual(result["hold_reason"], "reservation_or_lock_unverified")
+        self.assertIn("Preserve the lock", result["next_safe_actions"][1])
+        self.assertNotIn("--resume", " ".join(result["next_safe_actions"]))
         unknown = archive_services._project_update_terminal_cleanup_outcome_unknown_result(
             operator_resume_identifiers_supplied=False, archive_identity_metadata_read=False, cause_code="not-a-code")
         self.assertEqual(unknown["cause_code"], "unclassified")
+        self.assertIsNone(unknown["observed_version_update_lock_present"])
+        self.assertIn("--affirm-external-writers-quiescent", unknown["next_safe_actions"][1])
 
     def test_the_advised_delivery_command_is_complete(self):
         self.assertIn("archive project-version-update <archive-root> --resume --affirm-external-writers-quiescent",

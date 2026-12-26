@@ -10,6 +10,26 @@ locked updater may fetch or write. Direct unbound service calls fail before a
 private project read. Collision preserve-relocate and `project-bytecode-repair`
 approval remain fixed closed.
 
+## A failed download before the plan was sealed
+
+Use a separate official v0.4.83 launcher for the interrupted v0.4.81 to
+v0.4.82 update. Keep the original invocation root. A live approval can report
+a GitHub request limit before reservation. A later failure can leave a lock
+even after the limit clears. Follow the [recovery steps](releases/v0.4.83.md).
+
+When a preview reports `project_runtime_preparation_recovery_required`,
+stop other writers and use identifier-free `--resume` once. Before any move,
+WOM verifies the ownership record, live lock, archive identity, previous
+installation, source snapshot and supply file in the fetched tag. The only
+accepted partial candidate contains exactly that supply file and its parent.
+WOM preserves it outside the active transaction, completes the ordinary abort
+and retains a proof. If the move was interrupted, the saved file is checked
+again. Unknown material, mismatches or missing evidence block recovery.
+
+`preapproval_scaffold_cancelled` requires a new preview and new approval.
+`project_runtime_preparation_unverified` requires review of the cause code.
+Save stdout even if recovery stops before a result file can be bound.
+
 ## Slow worktree checks
 
 Reading the line endings of all tracked files can take longer than reading

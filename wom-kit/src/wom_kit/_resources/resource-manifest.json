@@ -1,6 +1,6 @@
 {
   "schema": "wom-kit/package-resource-manifest/v0.1",
-  "version": "0.4.82",
+  "version": "0.4.83",
   "source_of_truth": "wom-kit source resource directories",
   "file_count": 180,
   "files": [
@@ -787,8 +787,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/long-operations-and-updates.md",
       "packaged": "templates/ai-runtime/wom-archive/references/long-operations-and-updates.md",
-      "bytes": 3761,
-      "sha256": "24909c77cd604ebdc8cf7cb153d55d6e4c93381034423ceca57aaa3634d7e3d3"
+      "bytes": 4173,
+      "sha256": "f9a78f6e04497c1c77627faf9f0d684a7927df8782942426e294ed5741f62368"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/models-and-reasoning.md",
@@ -817,8 +817,8 @@
     {
       "source": "templates/ai-runtime/wom-archive/references/startup-and-update.md",
       "packaged": "templates/ai-runtime/wom-archive/references/startup-and-update.md",
-      "bytes": 9507,
-      "sha256": "964377f12e549134da12dd0c316eeba2f0e787bdf28709edda63260abf30c25f"
+      "bytes": 9622,
+      "sha256": "e5b654f0ff59018da4080904bdf53f151a778767d00bf9a7674b4fafe3ab6249"
     },
     {
       "source": "templates/ai-runtime/wom-archive/references/storage-scope.md",
@@ -1079,10 +1079,10 @@
       "sha256": "d619dc26af3216498c8392dfe838b0fe752d4bad9da998a58ca682d668fc510c"
     },
     {
-      "source": "docs/releases/v0.4.82.md",
-      "packaged": "release-notes/v0.4.82.md",
-      "bytes": 3083,
-      "sha256": "cc67567bbff91a6ac28553448e6fb4da737fcf9c6460c5bdcdf9af91931ff66d"
+      "source": "docs/releases/v0.4.83.md",
+      "packaged": "release-notes/v0.4.83.md",
+      "bytes": 3888,
+      "sha256": "fa2b8cc7fb64d024a000b7a37dd6df0a914512a87f9b83ed74d3af4e4bf71ad3"
     }
   ]
 }

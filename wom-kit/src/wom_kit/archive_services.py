@@ -62,6 +62,7 @@ from . import (
     project_update_git_runner,
     project_update_legacy_recovery,
     project_update_transaction,
+    project_update_preparation,
 )
 from .schema_validator import validate_schema
 from .version_policy import (
@@ -122942,6 +122943,7 @@ def wom_kit_project_update_runtime_policy(
     target_commit: str | None,
     *,
     runner: project_update_git_runner.TrustedProjectUpdateGitRunner,
+    cancelled_preparation_tag: str | None = None,
 ) -> dict[str, Any]:
     """Inspect the exact tagged source for the project-runtime policy."""
 
@@ -123054,6 +123056,10 @@ def wom_kit_project_update_runtime_policy(
         result["observation_reason_code"] = "project_runtime_policy_invalid"
         return result
     document = project_runtime.project_runtime_policy_document(raw)
+    if document is None and cancelled_preparation_tag is not None:
+        document = project_update_preparation.previous_release_policy(
+            cancelled_preparation_tag, target_commit, raw,
+        )
     if document is None:
         result["state"] = "invalid"
         result["observation_state"] = "failed"
@@ -123386,13 +123392,15 @@ def _project_update_resume_preapproval_transaction(
     expected_approval_root: Path,
     expected_archive_id: str,
     approval_identifier_supplied: bool,
+    abandon_started_approval: bool = False,
 ) -> dict[str, Any] | None:
     """Cancel one exact preapproval scaffold through the public resume path.
 
     No approval key or claim is opened here.  Selection requires either a live
     exact lock, or the exact prior lock binding plus durable lock absence for
     the post-unlink reservation-abort tail.  Only states that provably precede
-    native approval are eligible: an empty reservation, or a complete sealed
+    native approval are eligible: an empty reservation, an independently
+    verified pre-download supply file, or a complete sealed
     intent whose final lock backlink/checkpoint was not yet durable.
     """
 
@@ -123461,6 +123469,7 @@ def _project_update_resume_preapproval_transaction(
     supplied_reviewer = str(reviewed_by or "").strip()
     if approval_identifier_supplied and classification in {
         "reserved_locked_unsealed",
+        "reserved_locked_runtime_preparation",
         "reserved_abort_receipt_pending",
         "intent_sealed_lock_binding_incomplete",
     }:
@@ -123475,6 +123484,7 @@ def _project_update_resume_preapproval_transaction(
 
     if classification in {
         "reserved_locked_unsealed",
+        "reserved_locked_runtime_preparation",
         "reserved_abort_receipt_pending",
     }:
         reservation = (
@@ -123491,7 +123501,23 @@ def _project_update_resume_preapproval_transaction(
             raise ArchiveServiceError(
                 "project_version_update_resume_binding_mismatch"
             )
-        if classification == "reserved_locked_unsealed":
+        if classification == "reserved_locked_runtime_preparation":
+            if supplied_ref or supplied_target or supplied_reviewer or abandon_started_approval:
+                raise ArchiveServiceError("project_version_update_resume_binding_mismatch")
+            # The exact abort proof requires the Windows bound cleanup
+            # backend. Refuse before touching a candidate on other systems.
+            if not project_update_preparation.WINDOWS_RECOVERY_SUPPORTED:
+                return _project_update_preparation_result(project_root, "windows_recovery_required")
+            try:
+                aborted = project_update_preparation.cancel(
+                    project_root, inspection, expected_archive_id, reservation,
+                )
+            except Exception as failure:
+                reason = (str(failure) if isinstance(failure, project_update_preparation.PreparationUnverified)
+                          else "preparation_verification_or_abort_incomplete")
+                return _project_update_preparation_result(project_root, reason)
+            recovery_kind = "interrupted_runtime_preparation_cancelled"
+        elif classification == "reserved_locked_unsealed":
             expected_lock_bytes = reservation.existing_lock_bytes_read_only()
             aborted = reservation.abort_before_intent_seal(
                 expected_lock_bytes=expected_lock_bytes,
@@ -123570,10 +123596,10 @@ def _project_update_resume_preapproval_transaction(
                 recovery_kind
                 != "sealed_preapproval_scaffold_cancelled"
             ),
-            "lock_binding_verified_during_recovery": (
-                recovery_kind
-                == "sealed_preapproval_scaffold_cancelled"
-            ),
+            "lock_binding_verified_during_recovery": recovery_kind in {
+                "sealed_preapproval_scaffold_cancelled",
+                "interrupted_runtime_preparation_cancelled",
+            },
             "lock_absence_verified_after_recovery": True,
             "approval_key_accessed": False,
             "approval_claim_store_accessed": False,
@@ -123588,6 +123614,7 @@ def _project_update_resume_preapproval_transaction(
         "effect_summary": _project_update_preapproval_cancel_effect_summary(
             reservation_abort_evidence=recovery_kind in {
                 "empty_reservation_cancelled",
+                "interrupted_runtime_preparation_cancelled",
                 "empty_reservation_abort_receipt_completed",
             },
             cancellation_checkpoints=(
@@ -123602,6 +123629,27 @@ def _project_update_resume_preapproval_transaction(
         ],
         "files_written": [],
     }
+    if recovery_kind == "interrupted_runtime_preparation_cancelled":
+        result["preapproval_recovery"]["preparation_preserved"] = True
+        result["observed_version_update_lock_present"] = False
+        # Retain the ordinary cancellation proof. Compact only this abort,
+        # so a fresh preview does not require a second recovery invocation.
+        try:
+            authority = reservation.inspect_abort_receipt()["receipt_sha256"]
+            compacted = reservation.exact_cleanup(cleanup_authority_sha256=authority)
+        except (KeyError, TypeError, OSError, project_update_transaction.ProjectUpdateTransactionError):
+            compacted = False
+        if not compacted:
+            result = _project_update_terminal_cleanup_outcome_unknown_result(
+                operator_resume_identifiers_supplied=False, archive_identity_metadata_read=True,
+                cause_code="transaction_residue_unresolved", project_root=project_root,
+            )
+        return _project_update_attach_abort_history_compaction_effect(
+            result, _ProjectUpdateAbortHistoryCompactionOutcome(
+                discovered_count=1, attempted_count=1, completed_count=int(compacted),
+                cleanup_proof_count=int(compacted), incomplete=not compacted,
+            ),
+        )
     if result_close is not None:
         close_owned_resources, close_lifetime = result_close
         return _project_update_finish_nonterminal_service_result(
@@ -123987,7 +124035,7 @@ def _project_update_residue_inventory_read_only(project_root: Path | None) -> di
         update_names = names(updates)
         operation_names = names(operations)
         return {
-            "version_update_lock_present": (base / "version-update.lock").exists(),
+            "version_update_lock_present": os.path.lexists(base / "version-update.lock"),
             "terminal_active_handoff_present": "active.json" in terminal_names,
             "terminal_display_pending_present": "display-pending.json" in terminal_names,
             "terminal_other_entry_count": sum(
@@ -124032,7 +124080,8 @@ def _project_update_terminal_cleanup_outcome_unknown_result(
     if cause_code not in _PROJECT_UPDATE_OUTCOME_UNKNOWN_CAUSES:
         cause_code = "unclassified"
 
-    return {
+    inventory = _project_update_residue_inventory_read_only(project_root)
+    result = {
         "ok": False,
         "status": "terminal_cleanup_outcome_unknown",
         "reason_code": "project_version_update_terminal_cleanup_outcome_unknown",
@@ -124050,7 +124099,9 @@ def _project_update_terminal_cleanup_outcome_unknown_result(
             "terminal_cleanup_residue_observed_or_could_not_be_ruled_out"
         ),
         "update_completed": None,
-        "observed_version_update_lock_present": False,
+        "observed_version_update_lock_present": (
+            inventory["version_update_lock_present"] if inventory is not None else None
+        ),
         "automatic_resume_discovery": True,
         "operator_resume_identifiers_supplied": bool(
             operator_resume_identifiers_supplied
@@ -124074,7 +124125,7 @@ def _project_update_terminal_cleanup_outcome_unknown_result(
         "project_domain_files_written": [],
         "files_written": [],
         "cause_code": cause_code,
-        "residue_inventory": _project_update_residue_inventory_read_only(project_root),
+        "residue_inventory": inventory,
         "next_safe_actions": [
             "Stop without deleting private update metadata, changing the project pin, or retrying approval.",
             "If the previous update's result showed post_update_attention_required: true, run once with the "
@@ -124083,6 +124134,14 @@ def _project_update_terminal_cleanup_outcome_unknown_result(
             "to the WOM maintainer for forensic review."
         ],
     }
+    if project_root and inventory and inventory["version_update_lock_present"]:
+        result["hold_reason"] = project_update_preparation.hold_reason(project_root)
+        result["next_safe_actions"] = [
+            "Stop without deleting private update metadata, changing the project pin, or retrying approval.",
+            "Preserve the lock, files and approval records. Do not retry resume.",
+            "Keep the JSON on stdout even if no file is created. Report cause_code and hold_reason.",
+        ]
+    return result
 
 
 def _project_update_history_only_cleanup_result(
@@ -124257,6 +124316,7 @@ def _project_update_exact_preapproval_resume_classification_read_only(
         if classification
         in {
             "reserved_locked_unsealed",
+            "reserved_locked_runtime_preparation",
             "reserved_abort_receipt_pending",
             "intent_sealed_lock_binding_incomplete",
         }
@@ -124399,6 +124459,7 @@ def _project_update_terminal_cleanup_namespace_classification_read_only(
             candidate_classification = matching_orphans[0].classification
             if candidate_classification in {
                 "reserved_locked_unsealed",
+                "reserved_locked_runtime_preparation",
                 "reserved_abort_receipt_pending",
                 "intent_sealed_lock_binding_incomplete",
             }:
@@ -124490,6 +124551,7 @@ def _project_update_terminal_cleanup_namespace_classification_read_only(
                         else:
                             if exact_preapproval_classification in {
                                 "reserved_locked_unsealed",
+                                "reserved_locked_runtime_preparation",
                                 "reserved_abort_receipt_pending",
                             }:
                                 active_reservation = (
@@ -124501,7 +124563,7 @@ def _project_update_terminal_cleanup_namespace_classification_read_only(
                                 )
                                 if (
                                     exact_preapproval_classification
-                                    == "reserved_locked_unsealed"
+                                    in {"reserved_locked_unsealed", "reserved_locked_runtime_preparation"}
                                 ):
                                     active_reservation.existing_lock_bytes_read_only()
                                 elif (
@@ -124853,6 +124915,13 @@ def project_update_existing_transaction_read_only(
                 "prelock_classification": prelock_classification,
                 "abandon_applicable": False,
             }
+        if project_update_preparation.inspect_layout(project_root):
+            return {
+                **unobserved, "present": True, "status": "reserved",
+                "journal_state": "preparation_before_intent", "verified_phase_count": 0,
+                "lock_backlinked": True, "prelock_classification": "reserved_locked_runtime_preparation",
+                "abandon_applicable": False,
+            }
         transaction = project_update_transaction.ProjectUpdateTransaction.open(
             project_root, active_ref, verify_candidate_content=False
         )
@@ -124888,6 +124957,30 @@ def project_update_existing_transaction_read_only(
         }
     except BaseException:
         return unobserved
+
+
+def _project_update_preparation_result(project_root: Path, reason: str | None = None) -> dict[str, Any]:
+    code = ("project_runtime_preparation_unverified" if reason
+            else "project_runtime_preparation_recovery_required")
+    inventory = _project_update_residue_inventory_read_only(project_root)
+    existing = project_update_existing_transaction_read_only(project_root)
+    if reason:
+        existing["applicable_recovery"] = "manual_review"
+    return {
+        "reconciliation_required": bool(reason), "cleanup_authorized": False,
+        "ok": False, "status": "blocked", "reason_code": code, "reason_codes": [code],
+        "blocker_codes": [code], "blockers": [code], "cause_code": reason or "preparation_before_intent",
+        "update_completed": False, "fresh_approval_authorized": False, "automatic_retry_authorized": False,
+        "observed_version_update_lock_present": inventory and inventory["version_update_lock_present"],
+        "residue_inventory": inventory, "existing_transaction": existing,
+        "next_safe_actions": [
+            "Preserve the lock and files. Report the cause_code and the JSON on stdout to WOM support. Do not retry approval."
+            if reason else
+            "Stop other writers. Use the same root as the failed command. "
+            "With a separate official WOM-kit v0.4.83 or later, run archive project-version-update "
+            "<archive-root> --resume --affirm-external-writers-quiescent --format json. Capture stdout even without a result file."
+        ],
+    }
 
 
 def _project_update_fresh_update_cleanup_preflight_read_only(
@@ -125019,6 +125112,8 @@ def _project_update_fresh_update_cleanup_preflight_read_only(
         return _project_update_terminal_transaction_cleanup_required_result(
             exact_history_count=exact_history_count,
         )
+    if classification == "resume_required_exact" and project_update_preparation.inspect_layout(project_root):
+        return _project_update_preparation_result(project_root)
     if classification in {
         "recoverable_exact",
         "resume_required_exact",
@@ -125334,6 +125429,7 @@ def _project_update_terminal_cleanup_unknown_gate_read_only(
     except ArchiveServiceError as failure:
         if _project_update_exact_terminal_handoff_invalid_failure(failure):
             return _project_update_terminal_cleanup_outcome_unknown_result(
+                cause_code="terminal_handoff_invalid", project_root=project_root,
                 operator_resume_identifiers_supplied=(
                     operator_resume_identifiers_supplied
                 ),
@@ -125377,6 +125473,7 @@ def _project_update_terminal_cleanup_unknown_gate_read_only(
             )
         except project_update_transaction.ProjectUpdateTransactionError:
             return _project_update_terminal_cleanup_outcome_unknown_result(
+                cause_code="transaction_residue_unresolved", project_root=project_root,
                 operator_resume_identifiers_supplied=(
                     operator_resume_identifiers_supplied
                 ),
@@ -125426,6 +125523,7 @@ def _project_update_terminal_cleanup_unknown_gate_read_only(
                     )
                 ):
                     return _project_update_terminal_cleanup_outcome_unknown_result(
+                        cause_code="cleanup_tombstone_mismatch", project_root=project_root,
                         operator_resume_identifiers_supplied=(
                             operator_resume_identifiers_supplied
                         ),
@@ -125451,6 +125549,7 @@ def _project_update_terminal_cleanup_unknown_gate_read_only(
                 and not active_handoff_ref_matches
             ):
                 return _project_update_terminal_cleanup_outcome_unknown_result(
+                    cause_code="terminal_handoff_transaction_mismatch", project_root=project_root,
                     operator_resume_identifiers_supplied=(
                         operator_resume_identifiers_supplied
                     ),
@@ -125467,6 +125566,12 @@ def _project_update_terminal_cleanup_unknown_gate_read_only(
                 ),
                 proof_count=history_only_count,
             )
+        if (cleanup_classification == "resume_required_exact"
+                and not project_update_preparation.WINDOWS_RECOVERY_SUPPORTED
+                and project_update_preparation.inspect_layout(project_root)):
+            # Refuse on stdout before opening the Windows-only writer and
+            # output lifetime. The project still has its original live lock.
+            return _project_update_preparation_result(project_root, "windows_recovery_required")
         if cleanup_classification in {
             "recoverable_exact",
             "resume_required_exact",
@@ -125494,6 +125599,8 @@ def _project_update_terminal_cleanup_unknown_gate_read_only(
                 archive_identity_metadata_read=(
                     archive_identity_metadata_read
                 ),
+                cause_code="transaction_residue_unresolved",
+                project_root=project_root,
             )
         if cleanup_classification != "absent":
             raise ArchiveServiceError(
@@ -130316,6 +130423,7 @@ def _wom_kit_project_version_update_resume_live_transaction(
                     approval_identifier_supplied=(
                         _approval_identifier_supplied
                     ),
+                    abandon_started_approval=abandon_started_approval,
                 )
             )
             break
@@ -140460,7 +140568,13 @@ def _wom_kit_project_version_update_legacy_core_generator(
         }
     )
     project_runtime_bootstrap, project_runtime_bootstrap_summary = (
-        project_runtime.bootstrap_wheel_for_target(target_version or "")
+        project_runtime.bootstrap_wheel_for_target(
+            target_version or "",
+            preflight_repository=bool(
+                prepare_exact_approval and not dry_run and not blockers
+                and target_evidence.get("target_commit") != head_before
+            ),
+        )
     )
     project_runtime_policy = wom_kit_project_update_runtime_policy(
         mirror_path,
@@ -140572,6 +140686,13 @@ def _wom_kit_project_version_update_legacy_core_generator(
         blockers.append("project_runtime_policy_invalid")
     blockers.extend(project_runtime_plan_blockers)
     warnings.extend(project_runtime_plan_warnings)
+    if (
+        prepare_exact_approval and not dry_run
+        and project_runtime_policy["state"] == "deferred"
+        and project_runtime_bootstrap_summary.get("reason_code")
+        == project_runtime.REPOSITORY_RATE_LIMITED
+    ):
+        blockers.append(project_runtime.REPOSITORY_RATE_LIMITED)
     fetch_attempted = False
     fetch_succeeded = False
     # v0.4.35 (beta letter 167): the rewritten-origin diagnosis and acceptance.
@@ -140823,7 +140944,10 @@ def _wom_kit_project_version_update_legacy_core_generator(
             if project_runtime.REPOSITORY_RATE_LIMITED in blockers:
                 next_actions.insert(0, project_runtime.REPOSITORY_RATE_LIMIT_MESSAGE)
                 if status in {"failed_rollback_incomplete", "interrupted_rollback_incomplete"}:
-                    next_actions.insert(1, "업데이트 잠금을 보존하고 다시 시도하기 전에 복구 계획을 확인하세요.")
+                    next_actions.insert(1, "업데이트 잠금이 남았습니다. 다른 쓰기 작업을 멈추고 별도 공식 실행기로 "
+                                        "archive project-version-update <archive-root> --resume "
+                                        "--affirm-external-writers-quiescent --format json을 실행하세요. "
+                                        "결과 파일이 없으면 표준출력의 JSON을 확인하세요.")
         elif status == "no_change":
             next_actions = ["Start a new process and run archive version <project-or-archive-root> --format json."]
         elif restart_required:
@@ -141084,6 +141208,13 @@ def _wom_kit_project_version_update_legacy_core_generator(
                 "objet_bytes_read": False,
             },
         }
+        if (status in {"failed_rollback_incomplete", "interrupted_rollback_incomplete"}
+                and "project_runtime_candidate_preparation_incomplete" in blockers):
+            inventory = _project_update_residue_inventory_read_only(project_root)
+            payload["residue_inventory"] = inventory
+            payload["observed_version_update_lock_present"] = (
+                inventory and inventory["version_update_lock_present"]
+            )
         if owned_abort_compaction is not None:
             if owned_abort_compaction.incomplete:
                 # Source/runtime no-op is not a completed user journey while
@@ -141170,28 +141301,8 @@ def _wom_kit_project_version_update_legacy_core_generator(
                 .isoformat()
                 .replace("+00:00", "Z")
             )
-            project_identity_sha256 = (
-                project_update_transaction.sha256_document(
-                    {
-                        "approval_archive_identity_sha256": (
-                            exact_human_approval_archive_identity_sha256(
-                                _expected_archive_id
-                            )
-                        ),
-                        "preflight_git_config_sha256": (
-                            "sha256:" + str(preflight_git_config_digest)
-                        ),
-                        "root_label": root_label,
-                        "schema": (
-                            "wom-kit/project-update-project-identity/v0.4.3"
-                        ),
-                        "source_head_sha256": (
-                            project_update_transaction.sha256_document(
-                                {"head": head_before}
-                            )
-                        ),
-                    }
-                )
+            project_identity_sha256 = project_update_preparation.project_identity(
+                _expected_archive_id, root_label, str(preflight_git_config_digest), head_before,
             )
             prepared_legacy_reservation = (
                 _legacy_recovery_control.get(

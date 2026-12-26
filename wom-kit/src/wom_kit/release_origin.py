@@ -68,7 +68,9 @@ def _current_repository() -> str:
     return name
 
 
-def resolve_official_wheel(url: str, *, expected_version: str | None = None) -> re.Match | None:
+def resolve_official_wheel(
+    url: str, *, expected_version: str | None = None, preflight_repository: bool = False,
+) -> re.Match | None:
     parsed = urllib.parse.urlparse(url)
     if (parsed.scheme != "https" or parsed.netloc.lower() != "github.com"
             or parsed.params or parsed.query or parsed.fragment):
@@ -76,7 +78,12 @@ def resolve_official_wheel(url: str, *, expected_version: str | None = None) -> 
     match = WHEEL_PATH.fullmatch(parsed.path)
     if not match or (expected_version is not None and match["version"] != expected_version):
         return None
-    if match["owner"] == HISTORICAL_OWNER:
+    # An installed wheel may record the historical owner even though GitHub
+    # now redirects its download. On update approval, resolve that move before
+    # reserving a transaction. The redirect handler still checks the exact hop
+    # against the same cached numeric-ID lookup. Failures never enter the cache.
+    historical = match["owner"] == HISTORICAL_OWNER
+    if historical and not preflight_repository:
         return match
     try:
         current = _current_repository()
@@ -85,9 +92,9 @@ def resolve_official_wheel(url: str, *, expected_version: str | None = None) -> 
             if _rate_limited(error):
                 raise RepositoryIdentityRateLimited() from None
         return None
-    except (OSError, ValueError, HTTPException):
+    except (OSError, ValueError, HTTPException, RecursionError):
         return None
-    return match if current == match["owner"] + "/zettel-kasten" else None
+    return match if historical or current == match["owner"] + "/zettel-kasten" else None
 
 
 def official_wheel_match(url: str) -> re.Match | None:

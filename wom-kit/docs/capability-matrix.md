@@ -1,9 +1,9 @@
 ﻿# WOM-kit Capability Matrix
 
-Reconcile interrupted migrations and check each copy before removing local files.
-Version: v0.4.82 implementation and release scope
+Check GitHub request limits before starting an update and inspect a remaining lock before recovery.
+Version: v0.4.83 implementation and release scope
 
-Status: v0.4.82 candidate — Resume interrupted migrations and protect local copies. [Release scope](releases/v0.4.82.md).
+Status: v0.4.83 candidate — Recover interrupted project updates safely. [Release scope](releases/v0.4.83.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and session-owned writes truth
 Date: 2026-09-04
