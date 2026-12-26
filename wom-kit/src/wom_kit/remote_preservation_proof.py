@@ -213,23 +213,32 @@ class PreservationVerifier:
             binding["migration_scope"] = scope
         return binding
 
+    @staticmethod
+    def _body_bytes(result):
+        if (not isinstance(result, dict) or result.get("whole_get_attempted") is False
+                or result.get("presence_state") == "absent"):
+            return None
+        if result.get("whole_get_attempted") is True:
+            measured = result.get("whole_get_body_bytes")
+            return measured if type(measured) is int and measured >= 0 else None
+        if (type(result.get("size")) is int and result["size"] >= 0 and result.get("present") is True
+                and result.get("verification_state") in (None, "complete")
+                and isinstance(result.get("checksum_sha256"), str)
+                and re.fullmatch("[a-f0-9]{64}", result["checksum_sha256"])):
+            # The older transport contract likewise supplies a whole-body digest.
+            return result["size"]
+        return None
+
     def _measure_get(self, result):
         if result.get("whole_get_attempted") is False or result.get("presence_state") == "absent":
             return
-        measured = result.get("whole_get_body_bytes")
-        if result.get("whole_get_attempted") is True:
+        measured = self._body_bytes(result)
+        if measured is not None or result.get("whole_get_attempted") is True:
             self.full_get_count += 1
-            if type(measured) is int and measured >= 0:
-                self.full_get_bytes += measured
-                return
-        elif (type(result.get("size")) is int and result["size"] >= 0 and result.get("present") is True
-              and result.get("verification_state") in (None, "complete")
-              and isinstance(result.get("checksum_sha256"), str) and re.fullmatch("[a-f0-9]{64}", result["checksum_sha256"])):
-            # The older transport contract likewise supplies a whole-body digest.
-            self.full_get_count += 1
-            self.full_get_bytes += result["size"]
-            return
-        self.unmeasured_read_count += 1
+        if measured is not None:
+            self.full_get_bytes += measured
+        else:
+            self.unmeasured_read_count += 1
 
     def _read(self, operation, call, heartbeat, history):
         from .archive_services import _object_storage_backoff_ms
@@ -259,7 +268,7 @@ class PreservationVerifier:
                 start = report.attempt(operation, len(history))
             result = _call_with_heartbeat(attempt, heartbeat=heartbeat)
             if report:
-                report.received(start, result)
+                report.received(start, self._body_bytes(result))
             if not self.retry_transient_reads or len(history) >= _MAX_READ_RETRIES:
                 return result
             detail = _retry_detail(result)

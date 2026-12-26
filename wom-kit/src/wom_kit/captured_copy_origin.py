@@ -25,6 +25,7 @@ _SCHEMA = "wom-kit/captured-copy-origin/v1"
 _CONTROL = "paired-origin"
 _KINDS = ("migration", "staged", "managed")
 _ZONE = "zone_identifier"
+_MARKED = frozenset({_ZONE, guard.MIXED})
 
 
 def _require(condition):
@@ -79,8 +80,8 @@ def _presence(path, state):
         return "absent"
     if path is None or state == "unknown":
         return "unverified"
-    return {None: "body_only", guard.ZONE: _ZONE, guard.NAMED: "other_streams"}.get(
-        guard.stream_hold_reason(path), "unverified")
+    return {None: "body_only", guard.ZONE: _ZONE, guard.NAMED: "other_streams",
+            guard.MIXED: guard.MIXED}.get(guard.stream_hold_reason(path, distinguish_mixed=True), "unverified")
 
 
 class OriginReview:
@@ -91,21 +92,26 @@ class OriginReview:
         self.groups = []
 
     def observe(self, detail, item, row, managed, staged):
-        if (os.name != "nt" or not detail["hold"] or not item.get("formal_capture")
-                or not item.get("state")):
+        if os.name != "nt" or not detail["hold"] or not item.get("formal_capture"):
             return
         paths = {"managed": managed, "staged": staged, "migration": Path(item["path"])}
-        copies = {k: _presence(paths[k], detail[k]) for k in _KINDS}
-        if _ZONE not in copies.values() and detail["hold"] != guard.ZONE:
+        copies = ({k: _presence(paths[k], detail[k]) for k in _KINDS}
+                  if item.get("state") else dict.fromkeys(_KINDS, "unverified"))
+        marked = not _MARKED.isdisjoint(copies.values()) or detail["hold"] == guard.ZONE
+        if not marked and "unverified" not in copies.values():
             return
         reasons = [detail["hold"]]
-        if guard.ZONE not in reasons:
+        if marked:
             reasons.append(guard.ZONE)
+        if guard.MIXED in copies.values():
+            reasons.append(guard.NAMED)
+        if "unverified" in copies.values():
+            reasons.append(guard.UNKNOWN)
         if copies["staged"] not in ("absent", "unverified"):
             reasons.append("staged_copy_requires_separate_review")
         detail["hold_reasons"] = list(dict.fromkeys(reasons))
         detail["windows_origin"] = {
-            "copies": copies, "status": "retained", "relationship": "not_compared",
+            "copies": copies, "origin_identified": marked, "status": "retained", "relationship": "not_compared",
             "origin_refs": {}, "deletion_authorized": False,
         }
         self.groups.append((detail, item, row, paths))
@@ -121,7 +127,7 @@ class OriginReview:
             try:
                 _require(detail["remote"] == "verified_match" and entry["copies"]["managed"] not in
                          ("absent", "unverified") and _ZONE in entry["copies"].values())
-                _require(not {"unverified", "other_streams"}.intersection(entry["copies"].values()))
+                _require(not {"unverified", "other_streams", guard.MIXED}.intersection(entry["copies"].values()))
                 external = paths["migration"]
                 _require(external.is_absolute() and external.is_relative_to(Path(scope["folder"]))
                          and ".." not in external.parts and ".git" not in {p.casefold() for p in external.parts})
@@ -179,14 +185,17 @@ class OriginReview:
             return
         entries = [detail["windows_origin"] for detail, *_ in self.groups]
         count = len(entries)
-        drafts = sum(detail["hold"] == "protected_by_draft" for detail, *_ in self.groups)
+        identified = sum(e["origin_identified"] for e in entries)
+        drafts = sum(detail["hold"] == "protected_by_draft" and detail["windows_origin"]["origin_identified"]
+                     for detail, *_ in self.groups)
         verified = [e for e in entries if e["status"] == "sealed_and_restore_tested"]
         result["windows_origin_review"] = {
             "preservation_requested": self.requested,
             "preservation_complete": (bool(count) and len(verified) == count) if self.requested else None,
-            "origin_object_count": count, "draft_and_origin_count": drafts,
-            "origin_without_draft_count": count - drafts,
-            "marked_copies": {k: sum(e["copies"][k] == _ZONE for e in entries) for k in _KINDS},
+            "origin_object_count": identified, "draft_and_origin_count": drafts,
+            "origin_without_draft_count": identified - drafts,
+            "unclassified_object_count": count - identified,
+            "marked_copies": {k: sum(e["copies"][k] in _MARKED for e in entries) for k in _KINDS},
             "verified_copy_count": sum(len(e["origin_refs"]) for e in verified),
             "verified_object_count": len(verified),
             "incomplete_object_count": count - len(verified) if self.requested else 0,

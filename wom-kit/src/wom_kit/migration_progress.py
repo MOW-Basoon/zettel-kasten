@@ -105,12 +105,9 @@ class RemoteProgress:
         self.heartbeat()
         return self.read_bytes
 
-    def received(self, start, result):
-        # The worker is joined. Legacy senders may report only a final count.
-        if self.phase != "full_read" or not isinstance(result, dict):
-            return
-        size = result.get("whole_get_body_bytes")
-        if type(size) is int and size > 0 and self.read_bytes == start:
+    def received(self, start, size):
+        # The worker is joined. Older senders may report only a final count.
+        if self.phase == "full_read" and size and self.read_bytes == start:
             self.chunk(size)
 
     def backoff(self, retry):

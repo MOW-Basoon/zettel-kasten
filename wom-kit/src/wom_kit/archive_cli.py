@@ -19618,6 +19618,8 @@ def print_object_storage_offload_result(result: dict[str, Any], output_format: s
         print(f"Windows 출처 정보가 있는 대상 {origin['origin_object_count']}개 중 "
               f"초안도 참조하는 대상 {origin['draft_and_origin_count']}개, "
               f"복원 시험 확인 {origin['verified_object_count']}개입니다. 해당 사본은 계속 보존합니다.")
+        if origin.get("incomplete_object_count"):
+            print(f"부가 정보를 확인하거나 복원하지 못한 대상이 {origin['incomplete_object_count']}개 있습니다.")
     if summary := result.get("cleanup_summary"):
         print(f"PC {summary['completed_copy_count']:,}개 정리 완료 / {summary['remaining_copy_count']:,}개 남음 "
               f"(준비 중 {summary['preparation_held_count']:,}개 + 삭제 직전 {summary['cleanup_held_count']:,}개)")

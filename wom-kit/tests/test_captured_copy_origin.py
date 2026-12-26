@@ -132,6 +132,47 @@ class OriginReviewTests(unittest.TestCase):
         self.assertTrue(all(p.is_file() for p in c.managed + c.external))
         self.assertEqual(_zone(c.staged[1]).read_bytes(), _MARK_A)
 
+    def test_one_success_does_not_hide_a_mixed_stream_inventory(self):
+        c = self.case
+        _zone(c.external[0]).write_bytes(_MARK_A)
+        _zone(c.staged[1]).write_bytes(_MARK_B)
+        other = Path(str(c.staged[1]) + ":another:$DATA")
+        other.write_bytes(b"preserve this too")
+        self.assertEqual(c.verify()["planned_copy_count"], 0)
+        result, rows = self._request()
+        review = result["windows_origin_review"]
+        self.assertEqual(result["held_reasons"], {guard.ZONE: 1, guard.NAMED: 1})
+        self.assertEqual(review["origin_object_count"], 2)
+        self.assertEqual(review["verified_object_count"], 1)
+        self.assertEqual(review["incomplete_object_count"], 1)
+        self.assertFalse(review["preservation_complete"])
+        self.assertEqual(review["marked_copies"]["staged"], 1)
+        entry = rows[c.rows[1]["object_id"]]["windows_origin"]
+        self.assertEqual(entry["status"], "preservation_unconfirmed")
+        self.assertEqual(entry["copies"]["staged"], guard.MIXED)
+        self.assertEqual(entry["origin_refs"], {})
+        self.assertEqual(other.read_bytes(), b"preserve this too")
+        self.assertEqual(_zone(c.staged[1]).read_bytes(), _MARK_B)
+
+    def test_unreadable_inventory_is_not_counted_as_a_known_origin(self):
+        c = self.case
+        _zone(c.external[0]).write_bytes(_MARK_A)
+        c.verify()
+        original = guard.stream_hold_reason
+
+        def unreadable(path, **kwargs):
+            return guard.UNKNOWN if path == c.staged[1] else original(path, **kwargs)
+
+        with patch.object(guard, "stream_hold_reason", side_effect=unreadable):
+            result, rows = self._request()
+        review = result["windows_origin_review"]
+        self.assertEqual(review["origin_object_count"], 1)
+        self.assertEqual(review["unclassified_object_count"], 1)
+        self.assertEqual(review["incomplete_object_count"], 1)
+        self.assertEqual(review["verified_object_count"], 1)
+        self.assertFalse(review["preservation_complete"])
+        self.assertFalse(rows[c.rows[1]["object_id"]]["windows_origin"]["origin_identified"])
+
     def test_oversized_origin_and_other_streams_remain_held(self):
         c = self.case
         _zone(c.external[0]).write_bytes(b"x" * 65537)

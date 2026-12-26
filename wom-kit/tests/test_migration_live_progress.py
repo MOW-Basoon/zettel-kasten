@@ -83,6 +83,22 @@ class MigrationLiveProgressTests(unittest.TestCase):
             self.assertEqual(verifier.metrics()["proof_reuse_count"], 1)
             self.assertIsNone(progress.read_observer())
 
+    def test_completed_legacy_body_matches_io_but_partial_size_is_never_counted(self):
+        body = b"local fixture"
+        digest = hashlib.sha256(body).hexdigest()
+        response = {"present": True, "presence_state": "present", "size": len(body),
+                    "verification_state": "complete", "checksum_sha256": digest}
+        report = progress.RemoteProgress(lambda *args: None, [None, None])
+        verifier = PreservationVerifier(SimpleNamespace(head_object=lambda **kw: response),
+                                        store_ref="synthetic", execution_sha256="test")
+        verifier.read_progress = report
+        for i in range(2):
+            verifier.verify(key=str(i), object_id="sha256:" + digest, size=len(body),
+                            heartbeat=lambda: None, require_current=True)
+            self.assertEqual(verifier.metrics()["full_get_bytes"], len(body))
+            self.assertEqual(report.read_bytes, len(body))
+            response.update(whole_get_attempted=True, verification_state="incomplete")
+
     def test_stalled_head_has_no_bytes_and_cannot_invent_an_eta(self):
         seen = []
         report = progress.RemoteProgress(lambda *a: seen.append(a), [None])

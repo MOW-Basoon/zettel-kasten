@@ -15,9 +15,10 @@ from . import legacy_cleanup_bound_delete as bound
 ZONE = "windows_zone_identifier_requires_preservation"
 NAMED = "windows_alternate_streams_require_preservation"
 UNKNOWN = "windows_stream_inventory_unavailable"
+MIXED = "zone_identifier_with_other_streams"
 
 
-def stream_hold_reason(path: Path | str) -> str | None:
+def stream_hold_reason(path: Path | str, *, distinguish_mixed: bool = False) -> str | None:
     """Return a local deletion hold. This must never restrict remote verification."""
     if os.name != "nt":
         return None
@@ -57,6 +58,9 @@ def stream_hold_reason(path: Path | str) -> str | None:
         return None
     if names.count("::$DATA") != 1:
         return UNKNOWN
-    if len(names) == 2 and any(n.casefold() == ":zone.identifier:$data" for n in names):
-        return ZONE
+    if any(n.casefold() == ":zone.identifier:$data" for n in names):
+        if len(names) == 2:
+            return ZONE
+        if distinguish_mixed:
+            return MIXED
     return NAMED

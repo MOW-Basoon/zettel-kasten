@@ -1,4 +1,4 @@
-﻿"""The paired review must preserve Git protections while its own log grows."""
+"""The paired review must preserve Git protections while its own log grows."""
 import json
 import os
 from pathlib import Path
