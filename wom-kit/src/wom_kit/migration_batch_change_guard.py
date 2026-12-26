@@ -147,6 +147,28 @@ def _config_paths(root):
     return paths
 
 
+_GIT_FIELDS = {
+    "git_check_phase": frozenset({"baseline_comparison", "watch_start", "change_detection", "before_deletion"}),
+    "git_change_kind": frozenset({
+        "signed_scope_changed", "configuration_unavailable", "watch_limit", "watch_overflow",
+        "git_administration", "scope_unavailable", "watch_unavailable", "watch_root_changed",
+        "git_configuration", "git_index", "git_reference", "git_metadata", "git_environment",
+        "alias_or_external", "migration_source", "project_file", "journal_changed", "progress_log_changed",
+        "tracked_copy", "repository_unavailable", "registration_changed", "project_pin_unverified",
+    }),
+    "git_event_action": frozenset({"added", "removed", "modified", "renamed_from", "renamed_to", "unknown"}),
+}
+
+
+def public_git_diagnostic(value):
+    """Allow only a closed, path-free vocabulary, including on durable result reads."""
+    if (type(value) is not dict or not {"git_check_phase", "git_change_kind"} <= value.keys()
+            or any(type(key) is not str or key not in _GIT_FIELDS or type(item) is not str
+                   or item not in _GIT_FIELDS[key] for key, item in value.items())):
+        return {}
+    return value.copy()
+
+
 def diagnostic(phase, error, guard=None):
     """Return only fixed vocabulary publicly. Paths belong in the sealed per-item review."""
     if guard is not None and guard.failure:
@@ -157,6 +179,8 @@ def diagnostic(phase, error, guard=None):
         "migration_git_review_change_monitor_limit": "watch_limit",
         "migration_git_review_change_monitor_overflow": "watch_overflow",
         "migration_git_review_administration": "git_administration",
+        "migration_git_review_tracked": "tracked_copy",
+        "migration_git_inventory_unavailable": "scope_unavailable",
         "migration_git_review_evidence_unavailable": "scope_unavailable",
     }.get(str(error), "watch_unavailable" if phase in ("watch_start", "change_detection") else "scope_unavailable")
     return {"git_check_phase": phase, "git_change_kind": reason}, None

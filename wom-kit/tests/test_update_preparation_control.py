@@ -232,7 +232,7 @@ class UpdatePreparationControlTests(unittest.TestCase):
         for result in self.views(recovered):
             self.assertEqual(result["command_outcome"], "finished_succeeded")
             self.assertIs(result["control"]["project_update_recovery_required"], False)
-            self.assertIn("--target v0.4.85 --dry-run", " ".join(result["next_safe_actions"]))
+            self.assertIn("--target v0.4.86 --dry-run", " ".join(result["next_safe_actions"]))
 
     def test_missing_cancellation_proof_does_not_recommend_new_preview(self):
         payload = cancelled_preparation()

@@ -7,6 +7,7 @@ body itself was backed up. Callers must preserve both objects before deletion.
 from contextlib import contextmanager, ExitStack
 import ctypes
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -89,7 +90,7 @@ def _state(name, handle):
 
 
 @contextmanager
-def hold(path, body_state, *, base_handle=None, expected=None):
+def hold(path, body_state, *, base_handle=None, expected=None, zone_only=False):
     """Hold and verify every stream; an existing deletion handle may own body."""
     if os.name != "nt":
         raise _fail("activity_cleanup_streams_native_required")
@@ -108,9 +109,13 @@ def hold(path, body_state, *, base_handle=None, expected=None):
         if "::$DATA" not in names or len(set(names)) != len(names):
             raise _fail("activity_cleanup_stream_inventory_invalid")
         names.remove("::$DATA")
+        if zone_only and (len(names) != 1 or names[0].casefold() != ":zone.identifier:$data"):
+            raise _fail("activity_cleanup_stream_inventory_invalid")
         for name in names:
             handles[_name(name)] = _open(path, name)
             info = bound._windows_api().query(handles[name])
+            if zone_only and info.size > 64 * 1024:
+                raise _fail("activity_cleanup_stream_inventory_invalid")
             if (info.volume_serial, info.file_index) != (bound._windows_volume_serial_from_stat_device(approved.device), approved.inode):
                 raise _fail()
         rows = [_state(name, handle) for name, handle in handles.items()]
@@ -146,6 +151,27 @@ def inventory(path, body_state):
         return rows
 
 
+def _write_bundle(output, body_state, streams, handles, verify):
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+        manifest = {"schema": SCHEMA, "body_sha256": body_state["sha256"],
+                    "body_size": body_state["size"], "streams": streams}
+        archive.writestr(zipfile.ZipInfo("manifest.json"), json.dumps(manifest, sort_keys=True, ensure_ascii=True).encode())
+        for ordinal, row in enumerate(streams):
+            with archive.open(zipfile.ZipInfo(f"streams/{ordinal:04d}"), "w", force_zip64=True) as sink:
+                for chunk in _chunks(handles[row["name"]]):
+                    sink.write(chunk)
+        verify()
+
+
+def zone_bundle(path, body_state):
+    """Capture only a bounded Windows origin stream. Keep plaintext ZIP bytes in memory."""
+    with hold(path, body_state, zone_only=True) as (rows, handles, verify):
+        with io.BytesIO() as output:
+            _write_bundle(output, body_state, rows, handles, verify)
+            _verify_bundle(output, body_state, rows)
+            return rows, output.getvalue()
+
+
 def build_bundle(path, body_state, streams, destination):
     """Create an exact new bundle. Existing destinations are never replaced."""
     validate(streams)
@@ -157,15 +183,7 @@ def build_bundle(path, body_state, streams, destination):
     partial = destination.with_name(destination.name + "." + uuid.uuid4().hex + ".partial")
     with hold(path, body_state, expected=streams) as (_rows, handles, verify):
         with partial.open("xb") as output:
-            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-                manifest = {"schema": SCHEMA, "body_sha256": body_state["sha256"],
-                            "body_size": body_state["size"], "streams": streams}
-                archive.writestr(zipfile.ZipInfo("manifest.json"), json.dumps(manifest, sort_keys=True, ensure_ascii=True).encode())
-                for ordinal, row in enumerate(streams):
-                    with archive.open(zipfile.ZipInfo(f"streams/{ordinal:04d}"), "w", force_zip64=True) as sink:
-                        for chunk in _chunks(handles[row["name"]]):
-                            sink.write(chunk)
-                verify()
+            _write_bundle(output, body_state, streams, handles, verify)
             output.flush()
             os.fsync(output.fileno())
     verify_bundle(partial, body_state, streams)
@@ -177,6 +195,10 @@ def verify_bundle(path, body_state, streams):
     validate(streams)
     from .activity_cleanup import _safe_path
     _safe_path(path)
+    _verify_bundle(path, body_state, streams)
+
+
+def _verify_bundle(path, body_state, streams):
     try:
         with zipfile.ZipFile(path) as archive:
             expected_names = ["manifest.json", *(f"streams/{i:04d}" for i in range(len(streams)))]
@@ -216,6 +238,22 @@ def restore_new(body, bundle, destination, body_state, streams, *, before_publis
         return _restore_new_held(body, bundle, destination, body_state, streams, before_publish=before_publish)
 
 
+def restore_zone_new(body, payload, destination, body_state, streams):
+    """Restore an authenticated in-memory origin bundle to a new file only."""
+    from . import archive_services as services
+    body, destination = Path(body), Path(destination)
+    validate(streams)
+    if (len(streams) != 1 or streams[0]["name"].casefold() != ":zone.identifier:$data"
+            or streams[0]["size"] > 64 * 1024 or len(payload) > 128 * 1024):
+        raise _fail("activity_cleanup_stream_inventory_invalid")
+    with ExitStack() as held:
+        held.enter_context(services._activity_group_bound_directory_chain(Path(destination.anchor), destination.parent))
+        parent = held.enter_context(services._bound_directory_chain(Path(body.anchor), body.parent))
+        held.enter_context(services._hold_bound_regular_file(parent, body, os.lstat(body)))
+        with io.BytesIO(payload) as bundle:
+            return _restore_new_held(body, bundle, destination, body_state, streams)
+
+
 def _restore_new_held(body, bundle, destination, body_state, streams, *, before_publish=None):
     from .activity_cleanup import _safe_path, file_state
     from .object_storage_restore import _atomic_move_file_no_replace
@@ -228,7 +266,10 @@ def _restore_new_held(body, bundle, destination, body_state, streams, *, before_
     actual = file_state(body)
     if any(actual[key] != body_state[key] for key in ("sha256", "size")):
         raise _fail("activity_cleanup_restore_body_changed")
-    verify_bundle(bundle, body_state, streams)
+    if isinstance(bundle, io.BytesIO):
+        _verify_bundle(bundle, body_state, streams)
+    else:
+        verify_bundle(bundle, body_state, streams)
     temporary = destination.parent / (".wom-restore-" + uuid.uuid4().hex + ".partial")
     # On failure keep the owned partial as evidence; never substitute a partial
     # for the requested final file or overwrite a pre-existing file.

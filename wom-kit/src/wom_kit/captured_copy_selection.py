@@ -111,10 +111,16 @@ class PairReceipts:
         self.outside = _outside(record["scope"]["folder"]) if record["schema"] == SCHEMA else None
 
     def completed(self, token):
+        return self._read(token, "done")
+
+    def intent(self, token):
+        return self._read(token, "intent")
+
+    def _read(self, token, phase):
         if self.outside:
-            return control.read(self.root, token, "paired-done", optional=True)
+            return control.read(self.root, token, "paired-" + phase, optional=True)
         from .archive_services import archive_internal_path
-        relative = self.directory + "/paired-" + token[7:] + "-done.json"
+        relative = self.directory + "/paired-" + token[7:] + "-" + phase + ".json"
         if os.path.lexists(archive_internal_path(self.root, relative)):
             return cleanup._load_signed(self.root, relative)
         return None

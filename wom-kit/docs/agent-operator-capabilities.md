@@ -1,6 +1,6 @@
 # Agent Operator Capabilities Manifest
 
-In v0.4.85, start commands faster and check local files with less repeated work. [Release scope](releases/v0.4.85.md).
+In v0.4.86, inspect paired cleanup and verify recovery of Windows origin information. [Release scope](releases/v0.4.86.md).
 
 Status: v0.4.36 no-dialog grants, letter-168, and writer-session coverage gate
 
@@ -221,7 +221,7 @@ field remain `history_not_audited`. Inventory, shared capability availability,
 and command help consume the same content-free history. Current availability
 continues to be parser-derived; history does not grant execution authority.
 
-For the current v0.4.85 candidate parser, the inventory snapshot is:
+For the current v0.4.86 candidate parser, the inventory snapshot is:
 
 ```text
 canonical executable command paths: 312

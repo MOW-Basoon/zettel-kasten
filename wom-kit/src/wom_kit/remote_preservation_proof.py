@@ -177,6 +177,7 @@ class PreservationVerifier:
         shared = getattr(transport, "preservation_execution_proofs", None)
         self.proofs = shared if isinstance(shared, dict) else {}
         self.retry_transient_reads = retry_transient_reads
+        self.read_progress = None
         self.read_retry_count = 0
         self.presence_head_count = 0
         self.get_count = 0
@@ -235,9 +236,11 @@ class PreservationVerifier:
         from .operation_cancellation import OperationCancelled
         from .object_storage_preservation import _call_with_heartbeat
 
+        report = self.read_progress
+
         def attempt():
             try:
-                return call()
+                return report.observe(call) if report else call()
             except OperationCancelled:
                 raise
             except Exception as error:
@@ -252,7 +255,11 @@ class PreservationVerifier:
                 self.presence_head_count += 1
             else:
                 self.get_count += 1
+            if report:
+                start = report.attempt(operation, len(history))
             result = _call_with_heartbeat(attempt, heartbeat=heartbeat)
+            if report:
+                report.received(start, result)
             if not self.retry_transient_reads or len(history) >= _MAX_READ_RETRIES:
                 return result
             detail = _retry_detail(result)
@@ -262,6 +269,8 @@ class PreservationVerifier:
             # Discard the interrupted digest and start a new observation.
             if operation == "full_read":
                 self._measure_get(result)
+            if report:
+                report.backoff(len(history) + 1)
             delay = _object_storage_backoff_ms(len(history), random.random) / 1000
             time.sleep(max(delay, result.get("retry_after_seconds", 0)))
             heartbeat()
