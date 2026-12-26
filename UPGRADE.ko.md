@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.85 명령 시작과 파일 검사 속도 개선
+
+새 환경에서 `archive 0.4.85`를 확인하고 [프로젝트 업데이트를 미리 보세요](wom-kit/docs/releases/v0.4.85.md). 프로젝트 업데이트를 승인하면 실행 준비에 쓸 파일을 미리 만들어 검증합니다. 완료 후 프로젝트 실행기에서도 버전을 확인하세요.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0485-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.85/wom_kit-0.4.85-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.84 정식 반입한 관리본과 이관본 함께 검토하기
 
 별도 실행기에서 `archive 0.4.84`를 확인하고 프로젝트 업데이트를 미리 보세요. [검토 순서](wom-kit/docs/releases/v0.4.84.md)에 따라 한 건부터 확인하세요. 두 사본을 검토할 때까지 관리본을 남겨 두세요.

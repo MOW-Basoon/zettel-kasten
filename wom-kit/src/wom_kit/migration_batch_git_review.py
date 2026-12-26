@@ -38,6 +38,15 @@ class Group:
         self.file_targets = set()
         self.directory_targets = set()
 
+    def new_owner(self):
+        return Group(self.project, self.source)
+
+    def merge_owner(self, owner):
+        self.admins.update(owner.admins)
+        self.worktrees.update(owner.worktrees)
+        self.tracked.update(owner.tracked)
+        self.tracked_parents.update(owner.tracked_parents)
+
     def read_owner(self, worktree, head, row):
         self.worktrees.add(worktree)
         covers = self.source.is_relative_to(worktree) or worktree.is_relative_to(self.source)

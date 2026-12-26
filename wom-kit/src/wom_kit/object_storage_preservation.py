@@ -329,11 +329,26 @@ def _call_with_heartbeat(
 _VALIDATED_MANIFEST_LINES: dict[bytes, str] = {}
 
 
-@_work_timed("manifest_read_parse")
 def _read_manifest_groups(
     root: Path,
     *,
     progress: Callable[[str, str, int | None, int | None], None] | None,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    return _scan_manifest_groups(root, progress=progress, target_id=None)
+
+
+def _read_manifest_group_for_recheck(root: Path, *, object_id: str) -> list[dict[str, Any]]:
+    """Read every row for one object, including duplicates, for a live recheck only."""
+    _, groups = _scan_manifest_groups(root, progress=None, target_id=object_id)
+    return groups.get(object_id, [])
+
+
+@_work_timed("manifest_read_parse")
+def _scan_manifest_groups(
+    root: Path,
+    *,
+    progress: Callable[[str, str, int | None, int | None], None] | None,
+    target_id: str | None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     path = archive_services.archive_internal_path(root, "objects/manifests/files.jsonl")
     info = _plain_regular_file(path, max_bytes=_MAX_MANIFEST_BYTES)
@@ -358,6 +373,11 @@ def _read_manifest_groups(
                     continue
                 object_id = _VALIDATED_MANIFEST_LINES.get(raw)
                 if object_id is not None:
+                    # Skip decoding only for a byte-identical, previously validated
+                    # line outside this recheck. Still read and bound every line.
+                    if target_id is not None and object_id != target_id:
+                        validated[raw] = object_id
+                        continue
                     row = json.loads(raw)  # these exact bytes already passed the strict checks
                 else:
                     try:
@@ -375,6 +395,8 @@ def _read_manifest_groups(
                     ):
                         raise _fail("object_storage_preservation_manifest_invalid")
                 validated[raw] = object_id
+                if target_id is not None and object_id != target_id:
+                    continue
                 row["object_id"] = object_id
                 rows.append(row)
                 groups.setdefault(object_id, []).append(row)
@@ -387,7 +409,7 @@ def _read_manifest_groups(
     after = _plain_regular_file(path, max_bytes=_MAX_MANIFEST_BYTES)
     if after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
         raise _fail("object_storage_preservation_manifest_invalid")
-    if not rows:
+    if not validated:
         raise _fail("object_storage_preservation_manifest_invalid")
     _VALIDATED_MANIFEST_LINES = validated
     if progress is not None:

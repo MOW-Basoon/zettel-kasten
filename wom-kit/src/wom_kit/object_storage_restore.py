@@ -375,12 +375,15 @@ def _plain_regular_file_info(path: Path) -> os.stat_result | None:
     return info
 
 
-def _hash_file(path: Path, *, heartbeat: Callable[[], None]) -> tuple[str, int]:
+def _hash_file(path: Path, *, heartbeat: Callable[[], None], size_hint: int = 1024 * 1024) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
+    # The size hint controls allocation only. Read to EOF and compare both
+    # the actual length and digest before trusting a managed copy.
+    block_size = min(1024 * 1024, max(8192, size_hint + 1))
     with path.open("rb") as handle:
         while True:
-            chunk = handle.read(1024 * 1024)
+            chunk = handle.read(block_size)
             if not chunk:
                 break
             digest.update(chunk)
@@ -400,7 +403,7 @@ def _destination_state(
         return "absent"
     if info.st_size != expected_size:
         return "conflict"
-    observed, size = _hash_file(destination, heartbeat=heartbeat)
+    observed, size = _hash_file(destination, heartbeat=heartbeat, size_hint=info.st_size)
     if size != expected_size or not hmac.compare_digest(observed, spec_object_id.removeprefix("sha256:")):
         return "conflict"
     return "present_verified"
@@ -2091,7 +2094,11 @@ def _fresh_revalidated(plan: ObjectStorageRestorePlan) -> ObjectStorageRestorePl
         if any(not plan.scope.includes(spec.object_id, destructive=False) for spec in plan.specs):
             raise ObjectStorageScopeError("object_storage_scope_control_mismatch")
     if plan.concurrent:
-        _rows, groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
+        if len(plan.specs) == 1:
+            oid = plan.specs[0].object_id
+            groups = {oid: preservation._read_manifest_group_for_recheck(plan.archive_root, object_id=oid)}
+        else:
+            _rows, groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
         for spec in plan.specs:
             group = groups.get(spec.object_id)
             if not group or _source_token(object_id=spec.object_id, rows=group, remote_key=spec.remote_key,

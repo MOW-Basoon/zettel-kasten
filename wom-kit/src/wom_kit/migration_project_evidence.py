@@ -12,6 +12,7 @@ from . import activity_cleanup as activity
 from . import archive_services as services
 from . import project_runtime, release_origin
 from .version_policy import release_version_value
+from .operation_cancellation import OperationCancelled
 
 
 UNAVAILABLE = "migration_git_review_evidence_unavailable"
@@ -152,7 +153,9 @@ def _registered_roots(root):
         roots.add(path)
     if root not in roots:
         gaps.append((root, "worktree_registration_mismatch"))
-    return roots, sorted(gaps)
+    # Bind Git's actual registration records too. A branch, worktree lock or
+    # HEAD can change while another independent owner is still being read.
+    return roots, sorted(gaps), hashlib.sha256(raw).digest()
 
 
 def _index_stamp(path):
@@ -240,6 +243,53 @@ def _check_owner(root, index, candidate, row, batch=None):
     return {"root": str(root), "head": head, "index": stamp}
 
 
+def _check_final_layout(layout, owner):
+    """Recheck earlier reads after every owner and registration has finished."""
+    admin, common = layout
+    _require(owner["admin_identity"] == activity._directory_state(admin)["identity"]
+             and owner["common_identity"] == activity._directory_state(common)["identity"])
+    _require(owner["index"] == _index_stamp(admin / "index"))
+    for lock in (admin / "HEAD.lock", common / "packed-refs.lock", admin / "index.lock"):
+        _require(not _present(lock))
+
+
+def _owner_observations(probes, candidate, batch):
+    """Inspect independent Git owners without sharing mutable batch evidence.
+
+    The caller takes and rechecks the registrations. Each owner independently
+    checks its layout, HEAD and index before and after the read. Reduce in
+    discovery order, even when a later owner finishes or fails first.
+    """
+    parallel = (batch is not None and 2 <= len(probes) <= 3
+                and len({common for _, common, _ in probes}) == len(probes)
+                and services._wom_kit_git_probe_budget_summary() is None)
+
+    def observe(probe):
+        worktree, common, row = probe
+        local = batch.new_owner() if parallel else batch
+        layout = ()
+        try:
+            admin, actual_common, index = _worktree_layout(worktree, () if local is not None else (candidate,))
+            _require(actual_common == common)
+            layout = admin, actual_common
+            owner = _check_owner(worktree, index, candidate, row, local)
+            if local is not None:
+                local.admins.update(layout)
+            owner["admin_identity"] = activity._directory_state(admin)["identity"]
+            owner["common_identity"] = activity._directory_state(common)["identity"]
+            return layout, owner, None, local
+        except OperationCancelled:
+            raise
+        except (ValueError, RuntimeError, OSError) as error:
+            return layout, None, str(error), local
+
+    if not parallel:
+        return list(map(observe, probes))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(probes), thread_name_prefix="wom-git-owner") as pool:
+        return list(pool.map(observe, probes))
+
+
 def project_evidence(project, archive, candidate, related_worktrees, *, initial_gaps=(), scan_project=True,
                      candidate_identity=None, batch=None):
     from .migration_git_aliases import AliasReview
@@ -305,6 +355,7 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
         gap(mirror, "installed_project_pin_unverified")
     report["project_pin"] = "verified" if pin else "unverified"
     owners, visited, known_admins = {}, set(), set()
+    probes, registrations = [], []
     tracked = administration = False
     if len(roots) > 256:
         gap(project, "repository_limit_exceeded")
@@ -317,7 +368,7 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
             _require(_safe_absolute(root) == root)
             admin, common, _ = _worktree_layout(root, () if batch is not None else (candidate,))
             known_admins.update((admin, common))
-            registered, registration_gaps = _registered_roots(root)
+            registered, registration_gaps, stamp = _registered_roots(root)
             for path, reason in registration_gaps:
                 gap(path, reason)
             _require(len(registered) <= 256 and len(visited | registered) <= 256)
@@ -326,33 +377,39 @@ def project_evidence(project, archive, candidate, related_worktrees, *, initial_
             administration |= is_admin
             gap(root, "git_administration_contains_copy" if is_admin else "repository_or_registration_unreadable")
             continue
+        registrations.append((root, registered, registration_gaps, stamp))
         for worktree in sorted(registered):
             visited.add(worktree)
             row = {"path": path_label(project, worktree),
                    "path_relation": "covers_copy" if candidate.is_relative_to(worktree) else "disjoint",
                    "index": "unavailable", "head": "unavailable"}
             repository["worktrees"].append(row)
-            try:
-                admin, actual_common, index = _worktree_layout(worktree, () if batch is not None else (candidate,))
-                _require(actual_common == common)
-                known_admins.update((admin, actual_common))
-                owner = _check_owner(worktree, index, candidate, row, batch)
-                if batch is not None:
-                    batch.admins.update((admin, actual_common))
-                owner["admin_identity"] = activity._directory_state(admin)["identity"]
-                owner["common_identity"] = activity._directory_state(common)["identity"]
-                owners[worktree] = owner
-                if "tracked" in (row["head"], row["index"]):
-                    tracked = True
-                    gap(worktree, "exact_path_or_ancestor_tracked")
-            except (ValueError, RuntimeError, OSError) as error:
-                is_admin = str(error) == "migration_git_review_administration"
-                administration |= is_admin
-                gap(worktree, "git_administration_contains_copy" if is_admin else "index_head_or_worktree_unreadable")
+            probes.append((worktree, common, row))
+
+    observations = _owner_observations(probes, candidate, batch)
+    for root, registered, registration_gaps, stamp in registrations:
         try:
-            _require((registered, registration_gaps) == _registered_roots(root))
+            _require((registered, registration_gaps, stamp) == _registered_roots(root))
         except (ValueError, OSError, RuntimeError):
             gap(root, "worktree_registration_changed")
+    for (worktree, _, row), (layout, owner, error, local) in zip(probes, observations, strict=True):
+        known_admins.update(layout)
+        if local is not batch:
+            batch.merge_owner(local)
+        if error is not None:
+            is_admin = error == "migration_git_review_administration"
+            administration |= is_admin
+            gap(worktree, "git_administration_contains_copy" if is_admin else "index_head_or_worktree_unreadable")
+            continue
+        try:
+            _check_final_layout(layout, owner)
+        except (ValueError, OSError, RuntimeError):
+            gap(worktree, "index_head_or_worktree_unreadable")
+            continue
+        owners[worktree] = owner
+        if "tracked" in (row["head"], row["index"]):
+            tracked = True
+            gap(worktree, "exact_path_or_ancestor_tracked")
     for admin in sorted(admins - known_admins):
         gap(admin, "unresolved_git_administration")
     if not pin and not any(candidate.is_relative_to(owner) for owner in owners):

@@ -8,12 +8,15 @@ trust root.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import importlib.abc
 import importlib.util
 import io
 import json
 import marshal
+import os
+import stat
 from pathlib import Path
 import struct
 import sys
@@ -23,7 +26,7 @@ LEGACY_MODULES = ("archive_services", "archive_cli")
 # Fixed package modules observed on the installed CLI's startup path. Cache
 # preparation does not import them, and retaining bytecode does not eagerly
 # execute a module the selected command would otherwise leave unimported.
-MODULES = LEGACY_MODULES + (
+V2_MODULES = LEGACY_MODULES + (
     "completion_workflows", "project_runtime", "project_update_transaction",
     "project_update_legacy_recovery", "private_objet_metadata_writer",
     "notion_page_recovery", "notion_property_backfill",
@@ -32,9 +35,32 @@ MODULES = LEGACY_MODULES + (
     "duplicate_object_reconciliation", "operation_control",
     "credential_secure_intake",
 )
+# Compiling these frequently imported modules on every command dominated
+# startup in fresh installed processes. Keep each version's coverage fixed:
+# runtime verification must reject any unlisted bytecode, including on upgrades.
+MODULES = V2_MODULES + (
+    "_legacy_cleanup_fs", "_unicode17_tables", "approval_integrity", "archive_doctor",
+    "artifact_lifecycle_inventory", "command_status", "exact_approval_claims",
+    "exact_human_approval", "exact_human_approval_link", "exact_human_approval_windows",
+    "exact_human_approval_workflow", "exact_operation_manifest", "git_backup_session_scope",
+    "human_artifact_registry", "legacy_cleanup_bound_delete", "legacy_coordination_cleanup",
+    "legacy_coordination_retire", "local_recovery_sha_evolution", "markdown_display",
+    "object_storage_adoption", "object_storage_cleanup", "object_storage_offload",
+    "object_storage_restore", "object_storage_scope", "object_storage_setup_registration",
+    "object_storage_upload_exact", "objet_capture_batch_exact", "objet_capture_selection_exact",
+    "operation_approval_binding", "private_objet_metadata", "private_objet_metadata_index",
+    "private_objet_metadata_index_authority", "private_objet_metadata_index_health",
+    "private_objet_metadata_index_rebuild", "private_objet_metadata_index_session",
+    "private_objet_metadata_writer_contract", "project_update_git_runner",
+    "remote_preservation_proof", "runtime_guidance", "runtime_skill_install",
+    "saved_view_workflows", "source_fidelity_session_evidence", "source_intake_batch_exact",
+    "source_intake_chain_exact", "source_intake_record_exact", "target_sha_evolution",
+    "work_session_registry", "zettel_index_batch_lifecycle",
+)
 MANIFEST = "startup-cache.json"
 LEGACY_SCHEMA = "wom-kit/startup-cache/v1"
-SCHEMA = "wom-kit/startup-cache/v2"
+V2_SCHEMA = "wom-kit/startup-cache/v2"
+SCHEMA = "wom-kit/startup-cache/v3"
 MAX_BYTES = 64 * 1024 * 1024
 _COMPILED_PROOF_CACHE = set()
 _MAX_COMPILED_PROOFS = max(8, 4 * len(MODULES))
@@ -46,7 +72,7 @@ class StartupCacheError(ValueError):
 
 def _read(path):
     info = path.lstat()
-    if path.is_symlink() or getattr(info, "st_file_attributes", 0) & 1024 or not path.is_file() or info.st_size > MAX_BYTES:
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024 or info.st_size > MAX_BYTES:
         raise StartupCacheError("startup_cache_integrity_mismatch")
     raw = path.read_bytes()
     if len(raw) != info.st_size:
@@ -120,6 +146,40 @@ def build(package_root):
     return verify(root)
 
 
+def _read_pair(root, name, entry):
+    source = _read(root / (name + ".py"))
+    payload = _read(root / _filename(name))
+    source_hash, payload_hash = _sha(source), _sha(payload)
+    if (entry != {"source_sha256": source_hash, "cache_sha256": payload_hash,
+                  "source_size": len(source), "cache_size": len(payload)}
+            or payload[:16] != importlib.util.MAGIC_NUMBER + struct.pack("<I", 3) + importlib.util.source_hash(source)):
+        raise ValueError()
+    return source, payload, (sys.implementation.cache_tag, name, source_hash, payload_hash)
+
+
+def _verified_pairs(root, names, entries):
+    """Overlap independent Windows reads, keeping order and memory bounded."""
+    if os.name != "nt" or names != MODULES:
+        for name in names:
+            yield name, _read_pair(root, name, entries[name])
+        return
+
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    # No worker loads code or touches the shared compiled-proof set. Wait
+    # for every in-flight read on failure before returning to the launcher.
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for name in names:
+            pending.append((name, pool.submit(_read_pair, root, name, entries[name])))
+            if len(pending) == 4:
+                current, result = pending.popleft()
+                yield current, result.result()
+        for current, result in pending:
+            yield current, result.result()
+
+
 def verify(package_root, *, verify_compiled=False):
     root = Path(package_root)
     try:
@@ -131,6 +191,7 @@ def verify(package_root, *, verify_compiled=False):
             raise ValueError()
         expected_modules = {
             LEGACY_SCHEMA: LEGACY_MODULES,
+            V2_SCHEMA: V2_MODULES,
             SCHEMA: MODULES,
         }.get(document.get("schema"))
         if (set(document) != {"schema", "cache_tag", "magic", "modules"} or expected_modules is None
@@ -138,7 +199,7 @@ def verify(package_root, *, verify_compiled=False):
             or document["magic"] != importlib.util.MAGIC_NUMBER.hex()
             or set(document["modules"]) != set(expected_modules)):
             raise ValueError()
-        # The runtime's existing allow-list covers MODULES. A v1 manifest must
+        # The runtime's existing allow-list covers MODULES. An older manifest must
         # not silently admit an unverified extension cache through that list.
         for name in set(MODULES) - set(expected_modules):
             try:
@@ -148,21 +209,16 @@ def verify(package_root, *, verify_compiled=False):
             else:
                 raise ValueError()
         retained = {}
-        for name in expected_modules:
-            entry = document["modules"][name]
-            source, payload = _read(root / (name + ".py")), _read(root / _filename(name))
-            if (entry != {"source_sha256": _sha(source), "cache_sha256": _sha(payload), "source_size": len(source), "cache_size": len(payload)}
-                or payload[:16] != importlib.util.MAGIC_NUMBER + struct.pack("<I", 3) + importlib.util.source_hash(source)):
-                raise ValueError()
-            if verify_compiled:
-                proof_key = (sys.implementation.cache_tag, name, _sha(source), _sha(payload))
-                if proof_key not in _COMPILED_PROOF_CACHE:
-                    if not _compiled_code_matches(payload, source, name):
-                        raise ValueError()
-                    if len(_COMPILED_PROOF_CACHE) >= _MAX_COMPILED_PROOFS:
-                        _COMPILED_PROOF_CACHE.clear()
-                    _COMPILED_PROOF_CACHE.add(proof_key)
-            retained["wom_kit." + name] = (str(root / (name + ".py")), payload)
+        with closing(_verified_pairs(root, expected_modules, document["modules"])) as pairs:
+            for name, (source, payload, proof_key) in pairs:
+                if verify_compiled:
+                    if proof_key not in _COMPILED_PROOF_CACHE:
+                        if not _compiled_code_matches(payload, source, name):
+                            raise ValueError()
+                        if len(_COMPILED_PROOF_CACHE) >= _MAX_COMPILED_PROOFS:
+                            _COMPILED_PROOF_CACHE.clear()
+                        _COMPILED_PROOF_CACHE.add(proof_key)
+                retained["wom_kit." + name] = (str(root / (name + ".py")), payload)
         return retained
     except (OSError, ValueError, KeyError, TypeError, EOFError):
         raise StartupCacheError("startup_cache_integrity_mismatch") from None

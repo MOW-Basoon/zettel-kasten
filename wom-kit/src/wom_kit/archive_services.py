@@ -34,7 +34,9 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from functools import lru_cache
+from itertools import groupby
 from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -41355,6 +41357,60 @@ def _activity_group_membership_transaction_journal_path(
     )
 
 
+@lru_cache(maxsize=1)
+def _windows_archive_evidence_api() -> tuple[Any, Any]:
+    """Share the Win32 signatures only. Observations and handles belong to each open."""
+
+    from ctypes import wintypes
+
+    class ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    get_information = kernel32.GetFileInformationByHandle
+    get_information.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(ByHandleFileInformation),
+    ]
+    get_information.restype = wintypes.BOOL
+    read_file = kernel32.ReadFile
+    read_file.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    read_file.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    return kernel32, ByHandleFileInformation
+
+
 @contextmanager
 def _activity_group_bound_directory_chain(
     root: Path,
@@ -41469,53 +41525,12 @@ def _activity_group_bound_directory_chain(
     # FILE_LIST_DIRECTORY handle without delete sharing for the archive root
     # and every descendant component. This prevents a checked parent from
     # being replaced while a child or the final scan is opened.
-    import ctypes
     from ctypes import wintypes
 
-    class ByHandleFileInformation(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        ]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    create_file = kernel32.CreateFileW
-    create_file.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    create_file.restype = wintypes.HANDLE
-    get_information = kernel32.GetFileInformationByHandle
-    get_information.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(ByHandleFileInformation),
-    ]
-    get_information.restype = wintypes.BOOL
-    read_file = kernel32.ReadFile
-    read_file.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.c_void_p,
-    ]
-    read_file.restype = wintypes.BOOL
-    close_handle = kernel32.CloseHandle
-    close_handle.argtypes = [wintypes.HANDLE]
-    close_handle.restype = wintypes.BOOL
+    api, ByHandleFileInformation = _windows_archive_evidence_api()
+    create_file = api.CreateFileW
+    get_information = api.GetFileInformationByHandle
+    close_handle = api.CloseHandle
 
     file_share_read = 0x00000001
     file_share_write = 0x00000002
@@ -41606,6 +41621,7 @@ def _activity_group_bound_directory_chain(
             handles.append(open_bound_directory(current_path))
         yield {
             "path": target,
+            "root": canonical_root,
             "descriptor": None,
             "windows_handles": handles,
         }
@@ -41621,6 +41637,7 @@ def _activity_group_bound_directory_chain(
     finally:
         for handle in reversed(handles):
             close_handle(handle)
+        handles.clear()
 
 
 @contextmanager
@@ -41909,12 +41926,20 @@ def _hold_activity_group_evidence_file(
     path: Path,
     *,
     max_bytes: int,
+    _windows_parent: dict[str, Any] | None = None,
 ) -> Iterable[dict[str, Any]]:
     """Hold one exact non-reparse evidence file stable while authority is used."""
 
-    with _activity_group_bound_directory_chain(
-        root,
-        path.parent,
+    if _windows_parent is not None and (
+        os.name != "nt"
+        or _windows_parent["root"] != root
+        or _windows_parent["path"] != path.parent
+        or not _windows_parent["windows_handles"]
+    ):
+        raise OSError("activity_group_evidence_file_unsafe")
+    with (
+        nullcontext(_windows_parent) if _windows_parent is not None
+        else _activity_group_bound_directory_chain(root, path.parent)
     ) as binding:
         if os.name != "nt":
             parent_descriptor = binding["descriptor"]
@@ -41977,53 +42002,13 @@ def _hold_activity_group_evidence_file(
                 os.close(descriptor)
             return
 
-        import ctypes
         from ctypes import wintypes
 
-        class ByHandleFileInformation(ctypes.Structure):
-            _fields_ = [
-                ("dwFileAttributes", wintypes.DWORD),
-                ("ftCreationTime", wintypes.FILETIME),
-                ("ftLastAccessTime", wintypes.FILETIME),
-                ("ftLastWriteTime", wintypes.FILETIME),
-                ("dwVolumeSerialNumber", wintypes.DWORD),
-                ("nFileSizeHigh", wintypes.DWORD),
-                ("nFileSizeLow", wintypes.DWORD),
-                ("nNumberOfLinks", wintypes.DWORD),
-                ("nFileIndexHigh", wintypes.DWORD),
-                ("nFileIndexLow", wintypes.DWORD),
-            ]
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        create_file = kernel32.CreateFileW
-        create_file.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-        ]
-        create_file.restype = wintypes.HANDLE
-        get_information = kernel32.GetFileInformationByHandle
-        get_information.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(ByHandleFileInformation),
-        ]
-        get_information.restype = wintypes.BOOL
-        read_file = kernel32.ReadFile
-        read_file.argtypes = [
-            wintypes.HANDLE,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
-            wintypes.LPVOID,
-        ]
-        read_file.restype = wintypes.BOOL
-        close_handle = kernel32.CloseHandle
-        close_handle.argtypes = [wintypes.HANDLE]
-        close_handle.restype = wintypes.BOOL
+        api, ByHandleFileInformation = _windows_archive_evidence_api()
+        create_file = api.CreateFileW
+        get_information = api.GetFileInformationByHandle
+        read_file = api.ReadFile
+        close_handle = api.CloseHandle
 
         generic_read = 0x80000000
         file_share_read = 0x00000001
@@ -56004,8 +55989,20 @@ def archive_index_stable_file_snapshot(
 ) -> dict[str, Any]:
     """Read exact bytes while binding the path to one strong file generation."""
 
+    return _index_file_observation(root, path, max_bytes=max_bytes)[1]
+
+
+def _index_file_observation(
+    root: Path,
+    path: Path,
+    *,
+    max_bytes: int,
+    windows_parent: dict[str, Any] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Retain the exact canonical spelling checked during the byte observation."""
+
     lexical_root = Path(os.path.abspath(Path(root)))
-    canonical_root = lexical_root.resolve()
+    canonical_root = lexical_root if windows_parent is not None else lexical_root.resolve()
     candidate_path = Path(path)
     if not candidate_path.is_absolute():
         candidate_path = lexical_root / candidate_path
@@ -56050,11 +56047,16 @@ def archive_index_stable_file_snapshot(
     ):
         raise OSError("archive_index_projection_file_unsafe")
     before_generation = archive_index_file_generation(before)
-    with _hold_activity_group_evidence_file(
-        root,
-        path,
-        max_bytes=max_bytes,
-    ) as held:
+    # Only grouped rebuilds own a parent handle. Keep standalone observations
+    # on the ordinary bound-read interface used by the other readers.
+    observation = (
+        _hold_activity_group_evidence_file(root, path, max_bytes=max_bytes)
+        if windows_parent is None
+        else _hold_activity_group_evidence_file(
+            root, path, max_bytes=max_bytes, _windows_parent=windows_parent,
+        )
+    )
+    with observation as held:
         raw = held["raw"]
         descriptor = held.get("descriptor")
         held_stat = os.fstat(descriptor) if isinstance(descriptor, int) else os.stat(
@@ -56072,7 +56074,7 @@ def archive_index_stable_file_snapshot(
             or len(raw) != held_generation["file_size"]
         ):
             raise OSError("archive_index_projection_file_changed")
-    return {
+    return canonical_path, {
         "raw": raw,
         "file_sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
         "file_generation": held_generation,
@@ -155285,6 +155287,42 @@ def _archive_index_rebuild_commit_outcome(
     return "uncertain"
 
 
+def _index_zettel_observations(
+    root: Path, paths: list[Path],
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Read in the original order while retaining at most one parent chain.
+
+    The Windows chain holds every directory without delete sharing. Its
+    identity checks finish before changing groups or publishing any index.
+    Each file still goes through component, canonical path, handle, generation
+    and full byte checks under the rebuild's live mutation fence.
+    """
+    try:
+        for parent, siblings in groupby(paths, key=lambda path: path.parent):
+            if ".." in parent.parts:
+                raise OSError("archive_index_projection_file_outside_archive")
+            guard = (
+                _activity_group_bound_directory_chain(root, parent)
+                if os.name == "nt" else nullcontext(None)
+            )
+            with guard as binding:
+                for path in siblings:
+                    if binding is None:
+                        relative = archive_relative_path(path, root)
+                        snapshot = archive_index_stable_file_snapshot(
+                            root, path, max_bytes=ZETTEL_OBJET_LINK_ZETTEL_MAX_BYTES,
+                        )
+                    else:
+                        canonical, snapshot = _index_file_observation(
+                            root, path, max_bytes=ZETTEL_OBJET_LINK_ZETTEL_MAX_BYTES,
+                            windows_parent=binding,
+                        )
+                        relative = canonical.relative_to(root).as_posix()
+                    yield relative, snapshot
+    except OSError as exc:
+        raise ArchiveServiceError("archive_index_zettel_generation_unavailable") from exc
+
+
 def _index_archive_locked(
     archive_root: Path | str,
     *,
@@ -155585,130 +155623,120 @@ def _index_archive_locked(
         zettel_path_count = len(zettel_paths)
         if progress_callback is not None:
             progress_callback("index-zettels", "start", 0, zettel_path_count)
-        for path_index, path in enumerate(zettel_paths, start=1):
-            relative_path = archive_relative_path(path, root)
-            try:
-                zettel_snapshot = archive_index_stable_file_snapshot(
-                    root,
-                    path,
-                    max_bytes=ZETTEL_OBJET_LINK_ZETTEL_MAX_BYTES,
+        with closing(_index_zettel_observations(root, zettel_paths)) as observations:
+            for path_index, (relative_path, zettel_snapshot) in enumerate(observations, start=1):
+                zettel_generation = zettel_snapshot["file_generation"]
+                zettel_mtime_ns = zettel_generation["file_mtime_ns"]
+                index_stat_snapshot_rows.append(
+                    {
+                        "path": relative_path,
+                        **zettel_generation,
+                    }
                 )
-            except OSError as exc:
-                raise ArchiveServiceError(
-                    "archive_index_zettel_generation_unavailable"
-                ) from exc
-            zettel_generation = zettel_snapshot["file_generation"]
-            zettel_mtime_ns = zettel_generation["file_mtime_ns"]
-            index_stat_snapshot_rows.append(
-                {
-                    "path": relative_path,
-                    **zettel_generation,
-                }
-            )
-            try:
-                text = zettel_snapshot["raw"].decode("utf-8")
-            except UnicodeError:
-                insert_quarantined_zettel_row(
-                    relative_path,
-                    file_sha256=zettel_snapshot["file_sha256"],
-                    file_generation=zettel_generation,
-                    issue_code="frontmatter_unicode_error",
+                try:
+                    text = zettel_snapshot["raw"].decode("utf-8")
+                except UnicodeError:
+                    insert_quarantined_zettel_row(
+                        relative_path,
+                        file_sha256=zettel_snapshot["file_sha256"],
+                        file_generation=zettel_generation,
+                        issue_code="frontmatter_unicode_error",
+                    )
+                    zettel_count += 1
+                    continue
+                boundary = parse_zettel_content_boundary(text)
+                if boundary["state"] == "blocked":
+                    insert_quarantined_zettel_row(
+                        relative_path,
+                        file_sha256=zettel_snapshot["file_sha256"],
+                        file_generation=zettel_generation,
+                        issue_code=str(boundary["reason"]),
+                    )
+                    zettel_count += 1
+                    continue
+                frontmatter = boundary["frontmatter"]
+                body = boundary["body"]
+                zettel_status = frontmatter.get("status")
+                draft_creation = frontmatter.get("draft_creation") if isinstance(frontmatter.get("draft_creation"), dict) else {}
+                approved_body_sha256 = draft_creation.get("approved_body_sha256")
+                if not isinstance(approved_body_sha256, str) or not SHA256_RE.match(approved_body_sha256):
+                    approved_body_sha256 = None
+                if relative_path.startswith("zettels/") and zettel_status == "canonical":
+                    canonical_metadata_count += 1
+                    canonical_metadata_max_mtime_ns = max(canonical_metadata_max_mtime_ns, zettel_mtime_ns)
+                # Privacy/defense-in-depth: a 'redacted' zettel's plaintext (title/body/frontmatter) must
+                # never be written into the disposable on-disk index. path/id/status/kind are kept so the row
+                # stays countable + filterable; search additionally excludes redacted rows entirely.
+                redacted = zettel_status == "redacted"
+                projection = zettel_index_projection(root, frontmatter, body)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO zettels(
+                      path, zettel_id, title, status, kind, body, frontmatter_json,
+                      file_sha256, file_dev, file_ino, file_ctime_ns,
+                      file_size, file_mtime_ns, body_sha256, approved_body_sha256,
+                      forbidden_location_reference_found, normalized_title,
+                      body_prefix_sha256, origin_class, minted_at, created_at,
+                      mint_receipt_path
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        relative_path,
+                        frontmatter.get("id"),
+                        "" if redacted else frontmatter.get("title"),
+                        zettel_status,
+                        frontmatter.get("kind"),
+                        "" if redacted else body,
+                        "" if redacted else json.dumps(frontmatter, ensure_ascii=False, default=str),
+                        zettel_snapshot["file_sha256"],
+                        str(zettel_generation["file_dev"]),
+                        str(zettel_generation["file_ino"]),
+                        str(zettel_generation["file_ctime_ns"]),
+                        zettel_generation["file_size"],
+                        zettel_generation["file_mtime_ns"],
+                        "" if redacted else sha256_text(body),
+                        "" if redacted else approved_body_sha256,
+                        1 if (not redacted and contains_forbidden_location_reference(text)) else 0,
+                        "" if redacted else projection["normalized_title"],
+                        "" if redacted else projection["body_prefix_sha256"],
+                        None if redacted else projection["origin_class"],
+                        None if redacted else projection["minted_at"],
+                        None if redacted else projection["created_at"],
+                        None if redacted else projection["mint_receipt_path"],
+                    ),
                 )
                 zettel_count += 1
-                continue
-            boundary = parse_zettel_content_boundary(text)
-            if boundary["state"] == "blocked":
-                insert_quarantined_zettel_row(
-                    relative_path,
-                    file_sha256=zettel_snapshot["file_sha256"],
-                    file_generation=zettel_generation,
-                    issue_code=str(boundary["reason"]),
-                )
-                zettel_count += 1
-                continue
-            frontmatter = boundary["frontmatter"]
-            body = boundary["body"]
-            zettel_status = frontmatter.get("status")
-            draft_creation = frontmatter.get("draft_creation") if isinstance(frontmatter.get("draft_creation"), dict) else {}
-            approved_body_sha256 = draft_creation.get("approved_body_sha256")
-            if not isinstance(approved_body_sha256, str) or not SHA256_RE.match(approved_body_sha256):
-                approved_body_sha256 = None
-            if relative_path.startswith("zettels/") and zettel_status == "canonical":
-                canonical_metadata_count += 1
-                canonical_metadata_max_mtime_ns = max(canonical_metadata_max_mtime_ns, zettel_mtime_ns)
-            # Privacy/defense-in-depth: a 'redacted' zettel's plaintext (title/body/frontmatter) must
-            # never be written into the disposable on-disk index. path/id/status/kind are kept so the row
-            # stays countable + filterable; search additionally excludes redacted rows entirely.
-            redacted = zettel_status == "redacted"
-            projection = zettel_index_projection(root, frontmatter, body)
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO zettels(
-                  path, zettel_id, title, status, kind, body, frontmatter_json,
-                  file_sha256, file_dev, file_ino, file_ctime_ns,
-                  file_size, file_mtime_ns, body_sha256, approved_body_sha256,
-                  forbidden_location_reference_found, normalized_title,
-                  body_prefix_sha256, origin_class, minted_at, created_at,
-                  mint_receipt_path
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    relative_path,
-                    frontmatter.get("id"),
-                    "" if redacted else frontmatter.get("title"),
-                    zettel_status,
-                    frontmatter.get("kind"),
-                    "" if redacted else body,
-                    "" if redacted else json.dumps(frontmatter, ensure_ascii=False, default=str),
-                    zettel_snapshot["file_sha256"],
-                    str(zettel_generation["file_dev"]),
-                    str(zettel_generation["file_ino"]),
-                    str(zettel_generation["file_ctime_ns"]),
-                    zettel_generation["file_size"],
-                    zettel_generation["file_mtime_ns"],
-                    "" if redacted else sha256_text(body),
-                    "" if redacted else approved_body_sha256,
-                    1 if (not redacted and contains_forbidden_location_reference(text)) else 0,
-                    "" if redacted else projection["normalized_title"],
-                    "" if redacted else projection["body_prefix_sha256"],
-                    None if redacted else projection["origin_class"],
-                    None if redacted else projection["minted_at"],
-                    None if redacted else projection["created_at"],
-                    None if redacted else projection["mint_receipt_path"],
-                ),
-            )
-            zettel_count += 1
-            # Edges and facets are content: a redacted zettel's outgoing references and
-            # facet values are suppressed like its body. (Inbound edges TO a redacted
-            # zettel are filtered at query time.)
-            if not redacted:
-                from_id = str(frontmatter.get("id") or "")
-                if from_id:
-                    for ref in collect_referenced_zets(frontmatter):
-                        conn.execute(
-                            "INSERT INTO edges(from_id, to_id, edge_type) VALUES (?, ?, ?)",
-                            (from_id, ref["id"], ref.get("edge_type")),
-                        )
-                        edge_count += 1
-                    facets = frontmatter.get("facets")
-                    if isinstance(facets, dict):
-                        for facet_key, facet_value in facets.items():
-                            if insert_facet_row(from_id, str(facet_key), facet_value):
-                                facet_count += 1
-                            elif isinstance(facet_value, list):
-                                for index, item in enumerate(facet_value):
-                                    if insert_facet_row(from_id, str(facet_key), item):
-                                        facet_count += 1
-                                    else:
-                                        warnings.append(
-                                            f"facet list member not indexed: {from_id} facets.{facet_key}[{index}]"
-                                        )
+                # Edges and facets are content: a redacted zettel's outgoing references and
+                # facet values are suppressed like its body. (Inbound edges TO a redacted
+                # zettel are filtered at query time.)
+                if not redacted:
+                    from_id = str(frontmatter.get("id") or "")
+                    if from_id:
+                        for ref in collect_referenced_zets(frontmatter):
+                            conn.execute(
+                                "INSERT INTO edges(from_id, to_id, edge_type) VALUES (?, ?, ?)",
+                                (from_id, ref["id"], ref.get("edge_type")),
+                            )
+                            edge_count += 1
+                        facets = frontmatter.get("facets")
+                        if isinstance(facets, dict):
+                            for facet_key, facet_value in facets.items():
+                                if insert_facet_row(from_id, str(facet_key), facet_value):
+                                    facet_count += 1
+                                elif isinstance(facet_value, list):
+                                    for index, item in enumerate(facet_value):
+                                        if insert_facet_row(from_id, str(facet_key), item):
+                                            facet_count += 1
+                                        else:
+                                            warnings.append(
+                                                f"facet list member not indexed: {from_id} facets.{facet_key}[{index}]"
+                                            )
 
-            if progress_callback is not None and (
-                path_index == 1 or path_index == zettel_path_count or path_index % 250 == 0
-            ):
-                progress_callback("index-zettels", "scanned", path_index, zettel_path_count)
+                if progress_callback is not None and (
+                    path_index == 1 or path_index == zettel_path_count or path_index % 250 == 0
+                ):
+                    progress_callback("index-zettels", "scanned", path_index, zettel_path_count)
 
         if progress_callback is not None:
             progress_callback("index-zettels", "done", zettel_path_count, zettel_path_count)

@@ -101,7 +101,10 @@ def file_state(path, *, allow_link_group=False):
         opened = os.fstat(stream.fileno())
         if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
             raise ActivityCleanupError("activity_cleanup_file_changed")
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        # Bound allocation for small files. Always read to EOF even if the
+        # opened size no longer matches the path observation.
+        block_size = min(1024 * 1024, max(8192, opened.st_size + 1))
+        for chunk in iter(lambda: stream.read(block_size), b""):
             sha.update(chunk)
         end = os.fstat(stream.fileno())
     latest = path.lstat()

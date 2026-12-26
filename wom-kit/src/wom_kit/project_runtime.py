@@ -28,6 +28,7 @@ import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping
 
@@ -35,7 +36,6 @@ from .schema_validator import validate_schema
 from .version_policy import release_version_value
 from . import release_origin
 from .process_launch import noninteractive_creationflags
-
 
 PROJECT_RUNTIME_POLICY_SCHEMA = "wom-kit/project-runtime-policy/v0.1"
 PROJECT_RUNTIME_RECEIPT_SCHEMA = "wom-kit/project-runtime-receipt/v0.1"
@@ -766,8 +766,8 @@ def _stable_regular_file_observation(
     The descriptor prevents a post-open pathname swap from changing the byte
     stream.  Matching before/after descriptor, pathname, and ancestor
     snapshots rejects observable file or directory generation changes.
+    Size each raw read for the remaining bytes plus one to detect growth.
     """
-
     root = Path(ancestor_root) if ancestor_root is not None else path.parent
     try:
         path_before = path.lstat()
@@ -803,14 +803,14 @@ def _stable_regular_file_observation(
         digest = hashlib.sha256()
         chunks: list[bytes] | None = [] if collect_bytes else None
         total = 0
-        with os.fdopen(descriptor, "rb", closefd=True) as handle:
+        with os.fdopen(descriptor, "rb", buffering=0, closefd=True) as handle:
             descriptor = None
             while True:
-                chunk = handle.read(min(1024 * 1024, limit + 1 - total))
+                chunk = handle.read(min(1024 * 1024, opened_before.st_size + 1 - total))
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > limit:
+                if total > opened_before.st_size:
                     return None
                 digest.update(chunk)
                 if chunks is not None:
@@ -896,8 +896,8 @@ def project_runtime_policy_document(raw: bytes | None) -> dict[str, Any] | None:
         "runtime_root": ".zettel-kasten/runtimes/vX.Y.Z",
         "active_version_pin": ".zettel-kasten/installed-version.txt",
         "launcher": ".zettel-kasten/bin/archive.cmd",
-        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.84.json",
-        "supply_lock_sha256": "sha256:be2407325d9006ff28a4a5513de3bdf79b3fa5ff45baf65ef7f1507e62e878af",
+        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.85.json",
+        "supply_lock_sha256": "sha256:727ac1cf0699716c18f76429acee904497dee1da4bc9724481f000d9bbf69a10",
         "global_path_mutation": False,
     }
     if value != expected:
@@ -3420,21 +3420,55 @@ def _walk_regular_files(
     files: list[tuple[str, Path, int, str]] = []
     excluded = {item.casefold() for item in (excluded_top_level or set())}
     before_shape = shape_snapshot()
-    for logical, kind, _dev, _ino, _mode, expected_size, _mtime, _attrs in before_shape:
-        if kind != "file":
-            continue
-        path = root.joinpath(*PurePosixPath(logical).parts)
-        # The pre/post whole-tree shape binds every ancestor generation.  The
-        # per-file descriptor observation therefore needs to repeat only its
-        # immediate directory and pathname checks here.
-        digest, size = _sha256_file(path, tree_shape_bound=True)
-        if size != expected_size:
-            raise ProjectRuntimeError("project_runtime_tree_changed")
-        files.append((logical, path, size, digest))
+    pending = (
+        (logical, root.joinpath(*PurePosixPath(logical).parts), expected_size)
+        for logical, kind, _dev, _ino, _mode, expected_size, _mtime, _attrs in before_shape
+        if kind == "file"
+    )
+    parallel = os.name == "nt" and require_stable_tree_generation and len(before_shape) >= 64
+    with _runtime_file_observations(pending, parallel=parallel) as observations:
+        for logical, path, expected_size, digest, size in observations:
+            if size != expected_size:
+                raise ProjectRuntimeError("project_runtime_tree_changed")
+            files.append((logical, path, size, digest))
     if require_stable_tree_generation and shape_snapshot() != before_shape:
         raise ProjectRuntimeError("project_runtime_tree_changed")
     files.sort(key=lambda item: (item[0].casefold(), item[0]))
     return files
+
+
+@contextmanager
+def _runtime_file_observations(
+    pending: Iterator[tuple[str, Path, int]],
+    *,
+    parallel: bool,
+) -> Iterator[Iterator[tuple[str, Path, int, str, int]]]:
+    """Overlap Windows file opens only within one full tree observation.
+
+    Each worker performs the original descriptor-bound read. Bound the queue
+    as well as the worker count, consume observations in canonical order, and
+    join every reader on failure or before comparing the final tree shape.
+    """
+    def observe(row: tuple[str, Path, int]) -> tuple[str, Path, int, str, int]:
+        logical, path, expected_size = row
+        digest, size = _sha256_file(path, tree_shape_bound=True)
+        return logical, path, expected_size, digest, size
+
+    if not parallel:
+        yield map(observe, pending)
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import islice
+
+    workers = 4
+
+    def batches() -> Iterator[tuple[str, Path, int, str, int]]:
+        while batch := tuple(islice(pending, workers)):
+            yield from pool.map(observe, batch)
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="runtime-read") as pool:
+        yield batches()
 
 
 def _runtime_payload_observation(
@@ -5405,11 +5439,9 @@ def _is_reparse(stat_result: os.stat_result) -> bool:
     return bool(getattr(stat_result, "st_file_attributes", 0) & 0x400)
 
 
-def _file_link_count(path: Path, stat_result: os.stat_result) -> int:
-    """Return the real hard-link count (Windows stat may report zero)."""
-
-    if os.name != "nt":
-        return int(stat_result.st_nlink)
+@cache
+def _windows_link_count_api():
+    """Reuse only the native call signatures. Every observation opens its own handle."""
     import ctypes
     from ctypes import wintypes
 
@@ -5445,6 +5477,18 @@ def _file_link_count(path: Path, stat_result: os.stat_result) -> int:
     close = kernel32.CloseHandle
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
+    return create, get_info, close, _ByHandleFileInformation
+
+
+def _file_link_count(path: Path, stat_result: os.stat_result) -> int:
+    """Return the real hard-link count (Windows stat may report zero)."""
+
+    if os.name != "nt":
+        return int(stat_result.st_nlink)
+    import ctypes
+    from ctypes import wintypes
+
+    create, get_info, close, information_type = _windows_link_count_api()
     handle = create(
         str(path),
         0,
@@ -5457,7 +5501,7 @@ def _file_link_count(path: Path, stat_result: os.stat_result) -> int:
     if handle == wintypes.HANDLE(-1).value:
         raise ProjectRuntimeError("project_runtime_candidate_unreadable")
     try:
-        information = _ByHandleFileInformation()
+        information = information_type()
         if not get_info(handle, ctypes.byref(information)):
             raise ProjectRuntimeError("project_runtime_candidate_unreadable")
         return int(information.nNumberOfLinks)
