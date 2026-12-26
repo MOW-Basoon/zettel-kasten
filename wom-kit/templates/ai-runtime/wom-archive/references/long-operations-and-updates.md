@@ -55,3 +55,9 @@ WOM itself (old runtimes, bootstrap environments, update leftovers), preview
 `archive system-cleanup <archive-root> --dry-run --format json`, tell the human
 the kinds and `bytes_freed_total`, then approve that plan once. Never delete
 WOM folders by hand.
+
+For `project_runtime_preparation_recovery_required`, keep the lock, stop other
+writers and use a separate official v0.4.83 launcher on the original root for
+`project-version-update <root> --resume --affirm-external-writers-quiescent --format json`.
+Keep stdout even without a result file. After `preapproval_scaffold_cancelled`,
+preview again and obtain new approval. If unverified, preserve evidence and stop.

@@ -628,6 +628,63 @@ def _safe_matching_values(
     return matched
 
 
+def _project_update_preparation_result(payload: dict[str, Any]) -> str | None:
+    """Recognize recorded pre-plan results, never a live right to recover."""
+    recovery = payload.get("preapproval_recovery")
+    if (
+        payload.get("status") == "preapproval_scaffold_cancelled"
+        and isinstance(recovery, dict)
+        and recovery.get("kind") == "interrupted_runtime_preparation_cancelled"
+    ):
+        if (
+            payload.get("ok") is True
+            and payload.get("update_completed") is False
+            and payload.get("fresh_approval_required") is True
+            and recovery.get("lock_absence_verified_after_recovery") is True
+            and recovery.get("domain_writer_entered") is False
+            and payload.get("terminal_finalization") is None
+        ):
+            return "cancelled"
+        return "unverified"
+
+    if payload.get("status") == "blocked" and payload.get("ok") is False:
+        reason = payload.get("reason_code")
+        if reason == "project_runtime_preparation_unverified":
+            return "unverified"
+        if reason == "project_runtime_preparation_recovery_required":
+            return "preflight_blocked"
+
+    # v0.4.82 had no recovery kind or transaction ref in the failure
+    # artifact. Read the fixed effect flags, never project raw blockers.
+    rollback = payload.get("rollback")
+    source = payload.get("source_mirror")
+    pins = payload.get("pins")
+    runtime = payload.get("project_runtime")
+    receipt = payload.get("receipt")
+    if (
+        payload.get("ok") is False
+        and payload.get("status") in (
+            "failed_rollback_incomplete", "interrupted_rollback_incomplete"
+        )
+        and payload.get("mode") == "approve"
+        and isinstance(rollback, dict)
+        and rollback.get("lock_removed") is False
+        and rollback.get("prepared_runtime_bundle_removed") is False
+        and isinstance(source, dict)
+        and source.get("source_checkout_change_attempted") is False
+        and source.get("runtime_source_rematerialization_attempted") is False
+        and isinstance(pins, dict)
+        and pins.get("write_attempted_paths") == []
+        and pins.get("written_paths") == []
+        and isinstance(runtime, dict)
+        and runtime.get("launcher_write_attempted") is False
+        and isinstance(receipt, dict)
+        and receipt.get("written") is False
+    ):
+        return "rollback_incomplete"
+    return None
+
+
 def _safe_domain_projection(
     payload: dict[str, Any],
     *,
@@ -883,6 +940,7 @@ def _safe_domain_projection(
         "command": "project-version-update",
         "status": status,
         "completion_ok": result_ok,
+        "preparation_result": _project_update_preparation_result(payload),
         "attention_required": bool(
             not result_ok
             or terminal_finalization_invalid
@@ -3292,6 +3350,107 @@ _STAGED_CLEANUP_COMPLETED_ACTIONS = {
 }
 
 
+def _project_update_lock_present(root: Path) -> bool | None:
+    lock = root / PurePosixPath(project_update_transaction.PROJECT_UPDATE_LOCK_LOGICAL)
+    try:
+        _validate_existing_chain(root, lock)
+        os.lstat(lock)
+    except FileNotFoundError:
+        return False
+    except (OSError, OperationControlError):
+        return None
+    return True
+
+
+def _matching_preparation_layout(
+    root: Path, domain: dict[str, Any], first: dict[str, Any], latest: dict[str, Any]
+) -> str | None:
+    """Only suggest a separate verifier for a plausible match to this run."""
+    from .project_update_preparation import inspect_layout
+
+    try:
+        ref = project_update_transaction.active_transaction_ref_from_lock_read_only(root)
+        reserved = project_update_transaction.ReservedProjectUpdateTransaction.open(
+            root, ref
+        )
+        # A preflight observes an older reservation. An approved update that
+        # failed during preparation must have created it during this run.
+        created = _parse_timestamp(reserved.created_at)
+        if created > _parse_timestamp(latest["observed_at"]):
+            return None
+        if domain["preparation_result"] == "rollback_incomplete" and (
+            reserved.reservation.requested_target_tag != domain["target_tag"]
+            or created < _parse_timestamp(first["observed_at"])
+        ):
+            return None
+        layout = inspect_layout(root)
+        if layout not in ("supply_only", "preserved_supply"):
+            return None
+        reserved.existing_lock_bytes_read_only()
+        return layout
+    except (
+        OSError, OperationControlError, project_update_transaction.ProjectUpdateTransactionError
+    ):
+        return None
+
+
+def _observe_project_update_recovery(
+    root: Path, result: dict[str, Any], first: dict[str, Any], latest: dict[str, Any]
+) -> None:
+    domain = result["result"].get("domain")
+    if not isinstance(domain, dict) or domain.get("command") != "project-version-update":
+        return
+    preparation = domain.get("preparation_result")
+    # The CLI can save a dry-run journal in the archive. Its update lock is
+    # still scoped to the same project as the approval and resume commands.
+    if preparation == "preflight_blocked":
+        from .archive_services import _project_update_resume_project_root_read_only
+
+        root = _project_update_resume_project_root_read_only(root)
+    present = _project_update_lock_present(root)
+    domain["observed_version_update_lock_present"] = present
+    incomplete = domain["status"] in (
+        "failed_rollback_incomplete", "interrupted_rollback_incomplete"
+    )
+    if not incomplete and preparation is None:
+        return
+
+    # Keep the historical command outcome immutable. In particular, absence
+    # of today's lock alone cannot verify a cancellation or an update.
+    layout = None
+    required = None
+    if present is None:
+        state = "lock_observation_unavailable"
+    elif not present:
+        if preparation == "cancelled":
+            state = "preparation_cancelled"
+            required = False
+        else:
+            state = "lock_absent_recovery_unverified"
+    else:
+        if preparation in ("rollback_incomplete", "preflight_blocked"):
+            layout = _matching_preparation_layout(root, domain, first, latest)
+        state = "locked_preparation_candidate" if layout else "lock_present_unverified"
+        required = True
+    # A complete journal can still describe an update that needs recovery.
+    # Keep the transport observation separate from the action required now.
+    control = result["control"]
+    control["journal_recovery_required"] = control["recovery_required"]
+    control["project_update_recovery_required"] = required
+    if required is True:
+        control["recovery_required"] = True
+    control["resume_scope"] = "operation_control_only"
+    control["project_update_resume_for_verification"] = bool(layout)
+    domain["preparation_recovery"] = {
+        "status": state,
+        "layout_hint": layout,
+        "recovery_required": required,
+        "transaction_binding_verified": False,
+        "automatic_retry_allowed": False,
+        "cleanup_authorized": False,
+    }
+
+
 def _project_update_completed_next_actions(
     domain: object,
 ) -> list[str] | None:
@@ -3300,7 +3459,44 @@ def _project_update_completed_next_actions(
         or domain.get("command") != "project-version-update"
     ):
         return None
+    recovery = domain.get("preparation_recovery")
+    if isinstance(recovery, dict):
+        state = recovery["status"]
+        if state == "preparation_cancelled":
+            return [
+                "Preparation was cancelled without updating the project or granting approval",
+                "After resolving the original blocker, review a fresh preview before giving separate approval",
+                "Run archive project-version-update <project-or-archive-root> --target v0.4.83 --dry-run --format json",
+            ]
+        if state == "locked_preparation_candidate":
+            return [
+                "This command was blocked by an earlier interrupted preparation and the lock remains"
+                if domain.get("preparation_result") == "preflight_blocked"
+                else "The command ended but the update failed and a project update lock remains",
+                "Keep the lock and stop other writers. Use an external WOM v0.4.83 or later "
+                "with the same root as the failed update to verify and cancel the interrupted preparation",
+                "Run archive project-version-update <project-or-archive-root> --resume "
+                "--affirm-external-writers-quiescent --format json",
+                "Capture stdout and the exit code even if no result file is created. "
+                "If cancellation is not verified, preserve the lock and stop",
+            ]
+        if state == "lock_absent_recovery_unverified":
+            return [
+                "No lock is visible now, but this result does not confirm recovery or an update",
+                "Verify the separate recovery result and current project version before any fresh preview",
+            ]
+        return [
+            "A project update lock remains and cannot be matched safely to this result"
+            if state == "lock_present_unverified"
+            else "The current project update lock could not be inspected safely",
+            "Preserve the lock and transaction evidence for review. Do not delete, resume or repeat approval",
+        ]
     if domain.get("completion_ok") is True:
+        if domain.get("observed_version_update_lock_present") is True:
+            return [
+                "This successful result describes an earlier operation. A project update lock is present now",
+                "Preserve the lock and inspect the operation that created it before any new update",
+            ]
         if domain.get("terminal_finalization_invalid") is True:
             return [
                 "Preserve the bound output and terminal evidence because terminal finalization could not be validated",
@@ -3672,6 +3868,15 @@ def _inspect_operation(
             "Wait for the same operation; do not start a duplicate writer and do not treat a caller timeout as cancellation."
         ]
     elif state == "completed_result_available":
+        # ok indicates a successful observation, even for a failed command.
+        # Report command success separately on status, wait and recovery-plan.
+        result["command_outcome"] = (
+            "finished_succeeded"
+            if result["result"].get("ok") is True
+            and result["result"].get("exit_code") == 0
+            else "finished_not_successful"
+        )
+        _observe_project_update_recovery(root, result, first, latest)
         result["next_safe_actions"] = (
             _completed_result_next_actions(result["result"].get("domain"))
             or [
@@ -3820,17 +4025,6 @@ def recovery_plan(
                 "Keep the prepared source-intake result and authenticated capture receipts. Reconcile with objet-capture-batch --dry-run using the same --source-intake-execution-sha256; missing terminal output does not prove zero writes."
             )
     result["next_safe_actions"] = actions
-    if result.get("state") == "completed_result_available" and isinstance(
-        result.get("result"), dict
-    ):
-        # v0.4.58 (letter 180): ok/recovery_required describe operation
-        # control; say separately whether the command itself succeeded.
-        result["command_outcome"] = (
-            "finished_succeeded"
-            if result["result"].get("ok") is True
-            and result["result"].get("exit_code") == 0
-            else "finished_not_successful"
-        )
     return result
 
 

@@ -896,8 +896,8 @@ def project_runtime_policy_document(raw: bytes | None) -> dict[str, Any] | None:
         "runtime_root": ".zettel-kasten/runtimes/vX.Y.Z",
         "active_version_pin": ".zettel-kasten/installed-version.txt",
         "launcher": ".zettel-kasten/bin/archive.cmd",
-        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.82.json",
-        "supply_lock_sha256": "sha256:1f3733762c202a0277cff61478bdd6d6f3d1e64356ec63dff91f917297dce316",
+        "supply_lock": "wom-kit/project-runtime-supply-lock-v0.4.83.json",
+        "supply_lock_sha256": "sha256:2b62749070fc8325f7c828d9afea54f08449b5fe110a76119967da832a144b30",
         "global_path_mutation": False,
     }
     if value != expected:
@@ -1065,7 +1065,9 @@ def project_runtime_supply_lock(
     )
 
 
-def bootstrap_wheel_for_target(target: str) -> tuple[BootstrapWheel | None, dict[str, Any]]:
+def bootstrap_wheel_for_target(
+    target: str, *, preflight_repository: bool = False,
+) -> tuple[BootstrapWheel | None, dict[str, Any]]:
     target_version = _version(target)
     unavailable = {
         "available": False,
@@ -1096,7 +1098,9 @@ def bootstrap_wheel_for_target(target: str) -> tuple[BootstrapWheel | None, dict
         return None, unavailable
     parsed = urllib.parse.urlparse(url)
     try:
-        path_match = release_origin.resolve_official_wheel(url, expected_version=target_version)
+        path_match = release_origin.resolve_official_wheel(
+            url, expected_version=target_version, preflight_repository=preflight_repository,
+        )
     except release_origin.RepositoryIdentityRateLimited:
         unavailable["reason_code"] = REPOSITORY_RATE_LIMITED
         unavailable["next_safe_actions"] = list(REPOSITORY_RATE_LIMIT_ACTIONS)

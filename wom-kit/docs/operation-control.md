@@ -42,6 +42,18 @@ messages. A complete inspection with `safe_to_cleanup: false` is a valid saved
 result with process exit `1`, not a transport failure. Deferred entries remain
 staged and also produce that not-safe result.
 
+## A finished command with a failed project update
+
+A bound error result can be complete while the update is unfinished. Check
+`command_outcome`, `control.project_update_recovery_required` and the observed
+lock in the status or recovery plan. A remaining lock on a failed preparation
+also sets `control.recovery_required` even if `journal_recovery_required` is
+false. `resume_supported` applies only to operation control. The field
+`project_update_resume_for_verification` identifies the separate updater
+command that can verify a possible interrupted preparation. Only `project-version-update --resume` can check authority for
+cancellation. A historical success or a missing lock alone cannot prove that
+an interrupted update was recovered. Keep stdout when there is no result file.
+
 ## Start an observable command
 
 From an archive root:

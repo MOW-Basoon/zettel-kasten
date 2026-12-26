@@ -10269,8 +10269,18 @@ class ProjectUpdateTransactionTests(unittest.TestCase):
                             "project_domain_files_written": [],
                             "files_written": [],
                             # v0.4.56 (letter 178): the unknown result names its branch.
-                            "cause_code": "unclassified",
-                            "residue_inventory": None,
+                            "cause_code": "transaction_residue_unresolved",
+                            "residue_inventory": {
+                                "version_update_lock_present": False,
+                                "terminal_active_handoff_present": False,
+                                "terminal_display_pending_present": False,
+                                "terminal_other_entry_count": 0,
+                                "transaction_entry_count": 1,
+                                "runtime_cleanup_sidecar_count": 0,
+                                "operation_journal_count": 0,
+                                "operation_other_entry_count": 0,
+                                "names_echoed": False,
+                            },
                             "next_safe_actions": archive_services._project_update_terminal_cleanup_outcome_unknown_result(
                                 operator_resume_identifiers_supplied=False,
                                 archive_identity_metadata_read=False,

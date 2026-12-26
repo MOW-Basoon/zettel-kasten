@@ -11070,6 +11070,7 @@ class ProjectUpdateTransaction:
 
 def inspect_prelock_orphans(project_root: Path | str) -> tuple[OrphanInspection, ...]:
     """Content-free classification of reserved, sealed, and damaged update roots."""
+    from . import project_update_preparation
 
     project = _absolute(project_root)
     _safe_existing_chain(project, directory=True)
@@ -11246,6 +11247,11 @@ def inspect_prelock_orphans(project_root: Path | str) -> tuple[OrphanInspection,
                     classification = "manual_review_incomplete_or_unsafe"
                 elif intent_material_present:
                     classification = "manual_review_intent_seal_incomplete_or_invalid"
+                elif (lock_state == "exact" and backlink_exact
+                      and project_update_preparation.layout(project, reserved, files, directories)):
+                    # Routing only. The live service checks ownership and the
+                    # original installation under the append guard.
+                    classification = "reserved_locked_runtime_preparation"
                 elif candidate_present and not candidate_seal_present:
                     classification = "manual_review_candidate_partial"
                 elif candidate_seal_present and not candidate_present:
