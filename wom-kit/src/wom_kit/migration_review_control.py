@@ -19,6 +19,7 @@ from . import object_storage_restore as restore
 from .exact_operation_manifest import _read_plain_file
 
 _MAX_CONTROL = 1024 * 1024
+_PAIR_CONTROLS = {"paired-selection", "paired-intent", "paired-done"}
 _BATCH_CONTROLS = {"batch-selection", "batch-intent", "batch-done", "location-report"}
 _STAGED_CONTROLS = {"staged-selection", "staged-approval", "staged-intent", "staged-done", "staged-result",
                     "staged-restored", "staged-operation", "staged-recovered"}
@@ -62,10 +63,13 @@ def _location(root, digest, name):
     namespace = "remote-open-receipts" if name in {"open-intent", "open-result"} else "single-copy-reviews"
     if name in _BATCH_CONTROLS:
         namespace = "batch-copy-reviews"
+    if name in _PAIR_CONTROLS:
+        namespace = "paired-copy-reviews"
     if name in _STAGED_CONTROLS:
         namespace = "staged-copy-reviews"
     if (not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or
-            name not in {"selection", "intent", "done", "open-intent", "open-result"} | _BATCH_CONTROLS | _STAGED_CONTROLS):
+            name not in {"selection", "intent", "done", "open-intent", "open-result"}
+            | _BATCH_CONTROLS | _STAGED_CONTROLS | _PAIR_CONTROLS):
         raise ValueError(_ERROR)
     base = activity._safe_path(_local_state_root()).resolve(strict=True)
     archive_identity = hashlib.sha256(os.fsencode(os.path.normcase(str(root.resolve(strict=True))))).hexdigest()
@@ -164,6 +168,8 @@ def save(root, digest, name, document, *, outside=None, key_provider=None):
         outside = Path(document["inventory"]["single_copy_evidence"]["project"])
     if name == "batch-selection":
         outside = Path(document["inventory"]["batch_git_evidence"]["project"])
+    if name in _PAIR_CONTROLS and (outside is None or path.is_relative_to(root.resolve(strict=True))):
+        raise ValueError(_ERROR)
     if name in {"open-intent", "open-result"} and outside is None:
         raise ValueError(_ERROR)
     if outside is not None and path.is_relative_to(outside):
@@ -175,7 +181,7 @@ def save(root, digest, name, document, *, outside=None, key_provider=None):
 def _limit(name):
     # A sealed bulk selection contains many physical files. Per-file journals
     # and the original single-copy controls retain their small read limit.
-    bulk = {"batch-selection", "location-report", "staged-selection", "staged-result"}
+    bulk = {"paired-selection", "batch-selection", "location-report", "staged-selection", "staged-result"}
     return cleanup.MAX_DOCUMENT + _MAX_CONTROL if name in bulk else _MAX_CONTROL
 
 

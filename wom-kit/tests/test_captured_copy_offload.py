@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import unittest
+import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +19,13 @@ class CapturedCopyTests(unittest.TestCase):
     def setUp(self):
         fixture = migration.MigrationOffloadTests()
         self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
+        # Leave room outside the project for an enclosing worktree. These
+        # source tests do not stand in for the installed launcher.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.owner = Path(temp.name).resolve()
+        with patch.object(tempfile, "tempdir", str(self.owner)):
+            fixture.setUp()
         self.fixture = fixture
         self.root = root = fixture.root
         base = root.parent
@@ -116,6 +123,8 @@ class CapturedCopyTests(unittest.TestCase):
         self.assertEqual(code, 0, checked)
         self.assertEqual(checked["migration_folder"]["remote_verified_count"], 2, checked)
         self.assertEqual(checked["migration_folder"]["verified_count"], 0)
+        self.verified = checked
+        self.assertEqual(checked["paired_selection_sha256"], checked["selection_sha256"])
         self.args = ["object-storage-offload", "--apply-migration", checked["selection_sha256"], "--include-managed"]
         return self.cli(*self.args, "--dry-run", "--private-plan-output", str(self.report))
 
@@ -137,6 +146,76 @@ class CapturedCopyTests(unittest.TestCase):
         self.assertFalse(self.external[0].exists() or self.managed[0].exists())
         self.assertTrue(self.external[1].exists() and self.managed[1].exists() and self.staged[1].exists())
         self.assertEqual(self.attachment.read_text(encoding="utf-8"), self.note)
+
+    def headless(self, *, covering_repository=True):
+        from wom_kit import migration_review_control
+        self.register()
+        self.marker = self.root.parent / ".git"
+        self.marker.mkdir()
+        self.fixture.git(self.root, "init", "-q")
+        self.fixture.git(self.root, "add", "--", ".gitignore", "archive.yml")
+        self.fixture.git(self.root, "commit", "-qm", "Archive")
+        if covering_repository:
+            self.fixture.git(self.owner, "init", "-q")
+            self.fixture.git(self.owner, "commit", "--allow-empty", "-qm", "Outer worktree")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.controls = Path(temp.name).resolve()
+        store = patch.object(migration_review_control, "_local_state_root", return_value=self.controls)
+        store.start()
+        self.addCleanup(store.stop)
+
+    @unittest.skipUnless(os.name == "nt", "Windows encrypted pair controls")
+    def test_empty_marker_allows_a_verified_pair_but_never_standalone_cleanup(self):
+        self.headless()
+        plan = self.verify()
+        self.assertTrue(self.verified["paired_only"])
+        self.assertEqual(plan["planned_copy_count"], 2, plan)
+        self.assertEqual(plan["retained_copies"]["staged"]["count"], 1)
+        self.assertEqual(plan["retained_copies"]["managed"]["bytes"], self.managed[1].stat().st_size)
+        self.assertEqual(plan["retained_copies"]["migration"]["count"], 1)
+        self.assertFalse((self.root / "profiles/local/migration-offload").exists())
+        encrypted, = self.controls.rglob("paired-selection.bin")
+        self.assertNotIn(b"confidential/", encrypted.read_bytes())
+        self.cli(*self.args[:-1], "--dry-run", expect=1)
+        self.assertTrue(self.external[0].exists())
+        self.assertEqual(self.apply(plan)["local_bytes_freed"], plan["planned_local_bytes_freed"])
+        self.assertFalse(self.external[0].exists() or self.managed[0].exists())
+        self.assertTrue(self.external[1].exists() and self.staged[1].exists() and self.managed[1].exists())
+        self.assertEqual(len(list(self.controls.rglob("paired-done.bin"))), 1)
+        self.assertEqual(list(self.marker.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows encrypted pair controls")
+    def test_unresolved_git_cannot_be_cleared_by_removing_a_marker_after_review(self):
+        self.headless(covering_repository=False)
+        plan = self.verify()
+        self.assertEqual(plan["planned_copy_count"], 0)
+        self.assertEqual(plan["held_reasons"]["migration_git_inventory_unavailable"], 2)
+        self.marker.rmdir()
+        self.assertEqual(self.cli(*self.args, "--dry-run")["planned_copy_count"], 0)
+        self.assertTrue(all(path.exists() for path in self.external + self.managed))
+
+    @unittest.skipUnless(os.name == "nt", "Windows encrypted pair controls")
+    def test_pair_selection_binds_current_key_map_and_envelope(self):
+        self.headless()
+        self.verify()
+        before = self.fixture.mapping.read_bytes()
+        self.fixture.mapping.write_bytes(before + b" ")
+        self.cli(*self.args, "--dry-run", expect=1)
+        self.fixture.mapping.write_bytes(before)
+        encrypted, = self.controls.rglob("paired-selection.bin")
+        encrypted.write_bytes(encrypted.read_bytes()[:-1])
+        self.cli(*self.args, "--dry-run", expect=1)
+        self.assertTrue(all(path.exists() for path in self.external + self.managed))
+
+    def test_missing_managed_copy_requires_restore_first(self):
+        self.register()
+        self.managed[0].unlink()
+        plan = self.verify()
+        self.assertEqual(plan["planned_copy_count"], 0)
+        self.assertEqual(plan["held_reasons"]["managed_copy_restore_required"], 1, plan)
+        self.assertIn("object-storage-restore", " ".join(plan["next_safe_actions"]))
+        self.assertTrue(self.external[0].exists())
 
     def test_location_size_or_declaration_is_not_restoration_authority(self):
         plan = self.verify()

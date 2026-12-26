@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from . import activity_cleanup as activity
+from . import captured_copy_selection as paired
 from . import archive_services as services
 from . import object_storage_offload as offload
 from . import object_storage_adoption as adoption
@@ -22,6 +23,7 @@ from . import object_storage_preservation as preservation
 from . import object_storage_restore as restore
 from . import object_storage_setup_registration as setup
 from . import migration_review_control as single_control
+from . import migration_verification
 from . import migration_single_git_review as single_git
 from . import migration_batch_git_review as batch_git
 from .migration_progress import ByteProgress, CopyProgress
@@ -402,6 +404,10 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
         if path == root / restore._logical_key(oid):
             reason = "archive_managed_path"
         item = {"path": str(path), "object_id": oid, "size": state["size"]}
+        if reason in {"protected_provenance", "protected_by_draft"}:
+            provenance = groups[oid][0].get("provenance")
+            if isinstance(provenance, dict) and provenance.get("source") == "b4_local_objet_capture":
+                item["formal_capture"] = True
         if reason in {"protected_provenance", "protected_by_draft", "migration_retention_evidence_unreadable"}:
             held.append({**item, "state": state, "remote_key": key,
                          "reason": reason, "remote_check_only": True})
@@ -422,6 +428,9 @@ def match_inventory(archive_root, *, folder, ledgers, key_map, old_ref, store_re
         _review_held_copy(root.resolve(), source, candidate, related_worktrees or (), inventory)
     elif only is None:
         batch_git.classify(root.resolve(), source, inventory, tuple(sorted(set(map(Path, related_worktrees)))))
+    if candidate is None and inventory.get("git_protection") and paired.captures(inventory):
+        from . import captured_copy_git
+        captured_copy_git.classify(root.resolve(), source, inventory, related_worktrees or ())
     return inventory
 
 
@@ -498,6 +507,10 @@ def local_preview(inventory):
 
 def _git_diagnostic(inventory):
     result = {"git_protection": inventory["git_protection"]} if "git_protection" in inventory else {}
+    if review := inventory.get("pair_git_review"):
+        result["pair_git_review"] = {key: review[key] for key in ("candidate_count", "eligible_count", "held_count", "held_reasons")}
+        gaps = review.get("scope", {}).get("gaps", [])
+        result["pair_git_review"]["gap_reasons"] = dict(Counter(gap["reason"] for gap in gaps))
     if "git_batch_review" in inventory:
         result["git_batch_review"] = inventory["git_batch_review"]
     if "git_scope_review" in inventory:
@@ -510,6 +523,17 @@ def _git_diagnostic(inventory):
 
 
 def _git_actions(inventory):
+    if paired.captures(inventory) and not inventory["matches"]:
+        if inventory.get("single_copy_requested"):
+            return ["A standalone Git review cannot release a formal capture. Preview --verify-migration "
+                    "with the same --only and without --review-git-copy for paired review."]
+        actions = ["Keep both copies for paired review. If the managed copy was removed, restore it with "
+                   "object-storage-restore before reviewing the pair. Restore does not recreate the migration path."]
+        if inventory.get("git_protection") and not inventory.get("pair_git_evidence"):
+            actions.append("Git evidence is incomplete. Both copies stay in place. Inspect pair_git_review before "
+                           "a large read. Verify the installed project and any related worktrees, then repeat the "
+                           "preview. Leave Git metadata intact. Remote verification alone cannot release this hold.")
+        return actions
     if inventory.get("git_batch_review", {}).get("eligible_count"):
         return ["Review the eligible copy count and bytes. Keep files with unresolved Git or filesystem evidence in place."]
     if "git_protection" not in inventory:
@@ -546,17 +570,15 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
                      persist_proofs=True, io_metrics=None):
     """Use a streamed whole GET or a signed proof with a matching validator."""
     _check_binding(root, provider, store_ref, remote_binding, transport)
-    batch = inventory.get("batch_git_evidence")
-    proofs = ProofStore(root, key_provider=key_provider) if persist_proofs else None
-    if batch:
-        from .migration_remote_proof import MigrationProofStore
-        proofs = MigrationProofStore(root, project=Path(batch["project"]), provider=provider, key_provider=key_provider)
+    proofs = migration_verification.VerificationProofs(root, inventory, provider=provider,
+                                                       persist=persist_proofs, key_provider=key_provider)
     verifier = PreservationVerifier(transport, store_ref=store_ref, execution_sha256=execution_sha256,
                                     proof_store=proofs, retry_transient_reads=True)
     verified = []
     held = [item for item in inventory["held"] if not item.get("remote_check_only")]
-    candidates = [*inventory["matches"], *(item for item in inventory["held"] if item.get("remote_check_only"))]
+    candidates = migration_verification.candidates(inventory)
     outcomes = Counter()
+    missing_validator = 0
     # An immutable observation within this review can cover multiple physical
     # names for the same object. Apply still verifies each copy before removal.
     batch_reads = {}
@@ -575,8 +597,10 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
             state = batch_reads.get(key)
             if state is None:
                 evidence = verifier.verify(key=item["remote_key"], object_id=item["object_id"], size=item["size"],
-                                           heartbeat=heartbeat, require_current=bool(batch))
+                                           heartbeat=heartbeat, require_current=True)
                 state = evidence["state"]
+                if evidence.get("method") == "whole_get" and not evidence["proof"]["etag"]:
+                    missing_validator += 1
                 batch_reads[key] = state
             else:
                 duplicate_count += 1
@@ -594,7 +618,12 @@ def verify_inventory(root, inventory, *, provider, store_ref, remote_binding, tr
     if progress:
         progress("migration-verification", "done checking remote files", len(candidates), len(candidates))
     if io_metrics is not None:
-        io_metrics.update(verifier.metrics(), duplicate_lookup_count=duplicate_count, duplicate_lookup_bytes=duplicate_bytes)
+        io_metrics.update(verifier.metrics(), duplicate_lookup_count=duplicate_count, duplicate_lookup_bytes=duplicate_bytes,
+                          proof_storage=proofs.storage, proof_storage_reason=proofs.reason,
+                          proof_missing_strong_validator_count=missing_validator,
+                          proof_write_skipped_count=proofs.skipped,
+                          proof_write_failure_count=verifier.proof_write_failure_count - proofs.skipped,
+                          **migration_verification.retry_report(inventory, held, execution_sha256))
     return {**inventory, "matches": verified, "held": held, "remote_outcomes": dict(outcomes),
             "remote_verified_count": outcomes["verified_match"], "remote_verified_bytes": verified_bytes}
 
@@ -621,11 +650,33 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
         key_map = activity._safe_path(args.migration_key_map).resolve(strict=True)
         scope["batch_key_map"] = str(key_map)
         scope["batch_key_map_sha256"] = _key_map_sha256(key_map)
+    if paired.captures(inventory) and not inventory.get("single_copy_requested"):
+        pair_map = activity._safe_path(args.migration_key_map).resolve(strict=True)
+        scope.update(pair_key_map=str(pair_map), pair_key_map_sha256=_key_map_sha256(pair_map))
     review_digest = activity.digest({"scope": scope, "inventory": inventory})
     preview = {**local_preview(inventory), "plan_sha256": review_digest, "next_safe_actions": [
         "Run the same verification with --approve, --reviewed-by and --expected-manifest-sha256 set to this plan.",
         *_git_actions(inventory)]}
     if args.dry_run:
+        single = bool(inventory.get("single_copy_requested"))
+        persist = not single and not batch and _archive_selection_storage_available(root, inventory)
+        preview.update(paired.preview(root, inventory, persist))
+        if preview.get("paired_review", {}).get("selection_blocker") and not single:
+            preview["next_safe_actions"].append(
+                "Private paired review is unavailable. Check Windows user storage outside the project "
+                "before a large read. Keep both copies.")
+        proofs = migration_verification.VerificationProofs(root, inventory, provider=args.provider_kind, persist=persist)
+        items = migration_verification.objects(inventory)
+        preview["remote_read_budget"].update(proofs.budget(items, remote=remote, store_ref=args.registered_store_ref))
+        if destination := getattr(args, "private_plan_output", None):
+            migration_verification.private_index(root, scope["folder"], destination, review_digest, items)
+            preview.update(private_plan_written=True, writes_performed=True)
+            preview["next_safe_actions"].append(
+                "Keep the index private and omit --private-plan-output from the approval command.")
+        else:
+            preview["next_safe_actions"].append(
+                "To identify read failures privately, repeat this dry-run with --private-plan-output <new-file> "
+                "outside both folders and keep the index for this plan only.")
         return preview
     reviewer = services.safe_project_intake_actor_id(args.reviewed_by)
     if reviewer is None or args.expected_manifest_sha256 != review_digest:
@@ -683,16 +734,25 @@ def review_remote(root, args, inventory, transport_factory, progress=None):
         held = checked["held"]
         next_actions = (["Preview --apply-migration with the selection SHA-256, the registered --store-ref and the same connection."]
                         if selected else ["No standalone migration removal is ready. Keep the held copies in place."])
-        if selection_digest and persist and any(
-            item["reason"] == "protected_provenance" and item.get("remote_state") == "verified_match"
-            for item in held
-        ):
+        pair_digest, blocker = paired.issue(root, scope, checked, review_digest, selection_digest if persist else None)
+        if pair_digest:
             next_actions.append(
-                "For formal captures with registered locations, preview --apply-migration "
-                "<selection_sha256> --include-managed --dry-run before approving any removal."
-            )
+                "For registered formal captures preview --apply-migration <paired_selection_sha256> "
+                "--include-managed --dry-run with the current registered --store-ref and the same connection. "
+                "Review held reasons and both copies before separate approval.")
+        elif blocker and not single:
+            next_actions.append("Keep both copies. Check paired_selection_blocker, the remote results and "
+                                "private storage before repeating --verify-migration --dry-run.")
+        if metrics.get("retry_item_ranges"):
+            next_actions.append(
+                "Keep unreadable copies. Match retry_item_ranges (inclusive) to item_number in the private index "
+                "with the same plan SHA-256. If needed, recreate that index with --dry-run --private-plan-output "
+                "<new-file>. Recheck each object_id with --verify-migration --only instead of --all-sessions, "
+                "then review the full set again. Reuse requires a matching current validator.")
         return {"schema": schema, "ok": True, "state": "remote_review_complete",
-                "selection_sha256": selection_digest, "deletion_performed": False, "remote_io": metrics,
+                "selection_sha256": selection_digest or pair_digest, "deletion_performed": False, "remote_io": metrics,
+                "paired_selection_sha256": pair_digest, "paired_selection_blocker": blocker,
+                "paired_only": bool(pair_digest and not selection_digest),
                 "migration_folder": {"verified_count": len(selected), "verified_bytes": sum(i["size"] for i in selected),
                     "remote_outcomes": checked["remote_outcomes"],
                     "remote_verified_count": checked["remote_verified_count"], "remote_verified_bytes": checked["remote_verified_bytes"],
@@ -794,7 +854,9 @@ def cleanup_selection(root, args, factory, *, progress=None, progress_hook=None)
     relative = directory + "/selection.json"
     record = None
     batch = False
-    if not os.path.lexists(services.archive_internal_path(root, relative)):
+    if getattr(args, "include_managed", False):
+        record = paired.load(root, digest)
+    elif not os.path.lexists(services.archive_internal_path(root, relative)):
         record = single_control.read(root, digest, "selection", optional=True)
         if record is None:
             record = single_control.read(root, digest, "batch-selection", optional=True)
@@ -803,7 +865,8 @@ def cleanup_selection(root, args, factory, *, progress=None, progress_hook=None)
     if not external:
         _require_private_path(root, relative)
         record = cleanup._load_signed(root, relative)
-    if record.get("schema") != "wom-kit/migration-offload-verified/v1" or activity.digest(record) != digest:
+    if not getattr(args, "include_managed", False) and (
+            record.get("schema") != "wom-kit/migration-offload-verified/v1" or activity.digest(record) != digest):
         raise MigrationOffloadError("migration_selection_invalid")
     scope, inventory = record["scope"], record["inventory"]
     remote = {"service": "s3", "endpoint_host": args.endpoint_host, "bucket": args.bucket, "region": args.region or "auto"}
@@ -813,8 +876,6 @@ def cleanup_selection(root, args, factory, *, progress=None, progress_hook=None)
         raise MigrationOffloadError("migration_selection_scope_changed")
     if getattr(args, "include_managed", False):
         from .captured_copy_offload import run
-        if external or record.get("parent_selection_sha256"):
-            raise MigrationOffloadError("migration_scope_invalid")
         return run(root, args, record, factory, progress=progress, progress_hook=progress_hook)
     targets = inventory["matches"]
     evidence = inventory.get("single_copy_evidence")

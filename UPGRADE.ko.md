@@ -1,5 +1,18 @@
 # 업그레이드 가이드
 
+## v0.4.84 정식 반입한 관리본과 이관본 함께 검토하기
+
+별도 실행기에서 `archive 0.4.84`를 확인하고 프로젝트 업데이트를 미리 보세요. [검토 순서](wom-kit/docs/releases/v0.4.84.md)에 따라 한 건부터 확인하세요. 두 사본을 검토할 때까지 관리본을 남겨 두세요.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0484-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.84/wom_kit-0.4.84-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.83 설치 준비 중 멈춘 업데이트 복구하기
 
 기존 잠금을 그대로 두세요. 아래 명령으로 별도 실행기를 설치한 뒤 [복구 순서](wom-kit/docs/releases/v0.4.83.md)를 따라 주세요.
