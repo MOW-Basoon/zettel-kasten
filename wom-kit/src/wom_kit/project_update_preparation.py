@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from . import project_runtime, project_update_transaction as tx
@@ -34,6 +35,7 @@ def project_identity(archive_id: str, root_label: str, config: str, head: str) -
     })
 
 
+WINDOWS_RECOVERY_SUPPORTED = os.name == "nt"
 _ARTIFACTS = project_runtime.PROJECT_RUNTIME_ARTIFACTS_NAME
 _LOCK = f"{_ARTIFACTS}/{project_runtime.PROJECT_RUNTIME_RETAINED_LOCK_NAME}"
 _SCAFFOLD = {"append.guard", "marker.json", tx.RESERVATION_LOCK_BACKLINK_NAME}

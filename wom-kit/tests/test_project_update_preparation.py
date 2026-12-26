@@ -67,13 +67,16 @@ class PreparationRecoveryTests(unittest.TestCase):
         pin = self.meta / "installed-version.txt"
         original = pin.read_bytes()
         pin.write_text(fixture["target_tag"], encoding="utf8")
+        with patch.object(prep, "WINDOWS_RECOVERY_SUPPORTED", False):
+            code, blocked = self.resume()
+        self.assertEqual(code, 1)
+        self.assertEqual(blocked.get("cause_code"), "windows_recovery_required")
+        self.assertTrue(self.lock.exists())
+        self.assertTrue(self.artifact.exists())
+        if os.name != "nt":
+            return
         code, held = self.resume()
         self.assertEqual(code, 1)
-        if os.name != "nt":
-            self.assertEqual(held.get("cause_code"), "windows_recovery_required")
-            self.assertTrue(self.lock.exists())
-            self.assertTrue(self.artifact.exists())
-            return
         self.assertEqual(held.get("cause_code"), "installed_version_unverified", str(held)[:1200])
         self.assertTrue(self.lock.exists())
         self.assertTrue(self.artifact.exists())

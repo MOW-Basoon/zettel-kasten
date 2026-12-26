@@ -1065,9 +1065,7 @@ def project_runtime_supply_lock(
     )
 
 
-def bootstrap_wheel_for_target(
-    target: str, *, preflight_repository: bool = False,
-) -> tuple[BootstrapWheel | None, dict[str, Any]]:
+def bootstrap_wheel_for_target(target: str, *, preflight_repository: bool = False) -> tuple[BootstrapWheel | None, dict[str, Any]]:
     target_version = _version(target)
     unavailable = {
         "available": False,
@@ -1098,9 +1096,7 @@ def bootstrap_wheel_for_target(
         return None, unavailable
     parsed = urllib.parse.urlparse(url)
     try:
-        path_match = release_origin.resolve_official_wheel(
-            url, expected_version=target_version, preflight_repository=preflight_repository,
-        )
+        path_match = release_origin.resolve_official_wheel(url, expected_version=target_version, preflight_repository=preflight_repository)
     except release_origin.RepositoryIdentityRateLimited:
         unavailable["reason_code"] = REPOSITORY_RATE_LIMITED
         unavailable["next_safe_actions"] = list(REPOSITORY_RATE_LIMIT_ACTIONS)

@@ -123506,7 +123506,7 @@ def _project_update_resume_preapproval_transaction(
                 raise ArchiveServiceError("project_version_update_resume_binding_mismatch")
             # The exact abort proof requires the Windows bound cleanup
             # backend. Refuse before touching a candidate on other systems.
-            if os.name != "nt":
+            if not project_update_preparation.WINDOWS_RECOVERY_SUPPORTED:
                 return _project_update_preparation_result(project_root, "windows_recovery_required")
             try:
                 aborted = project_update_preparation.cancel(
@@ -124137,7 +124137,8 @@ def _project_update_terminal_cleanup_outcome_unknown_result(
     if project_root and inventory and inventory["version_update_lock_present"]:
         result["hold_reason"] = project_update_preparation.hold_reason(project_root)
         result["next_safe_actions"] = [
-            "Preserve the lock, files and approval records. Do not retry approval or resume.",
+            "Stop without deleting private update metadata, changing the project pin, or retrying approval.",
+            "Preserve the lock, files and approval records. Do not retry resume.",
             "Keep the JSON on stdout even if no file is created. Report cause_code and hold_reason.",
         ]
     return result
@@ -125565,6 +125566,12 @@ def _project_update_terminal_cleanup_unknown_gate_read_only(
                 ),
                 proof_count=history_only_count,
             )
+        if (cleanup_classification == "resume_required_exact"
+                and not project_update_preparation.WINDOWS_RECOVERY_SUPPORTED
+                and project_update_preparation.inspect_layout(project_root)):
+            # Refuse on stdout before opening the Windows-only writer and
+            # output lifetime. The project still has its original live lock.
+            return _project_update_preparation_result(project_root, "windows_recovery_required")
         if cleanup_classification in {
             "recoverable_exact",
             "resume_required_exact",
