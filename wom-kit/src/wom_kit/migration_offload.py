@@ -87,6 +87,21 @@ def _tracked_files(source, *, path=None):
     tracked = set()
     try:
         _environment_supported()
+        # A completely empty administrative directory cannot own an ordinary
+        # Git index. Fail closed before launching Git for any inner worktrees.
+        # Only the separate full scope review can release this hold. Repeat
+        # the ordinary live checks below if no such marker was observed.
+        for directory in (source, *source.parents):
+            git_dir = directory / ".git"
+            try:
+                marker = os.lstat(git_dir)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(marker.st_mode) and not (
+                    getattr(marker, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                with os.scandir(git_dir) as entries:
+                    if next(entries, None) is None:
+                        raise MigrationOffloadError("migration_git_inventory_unavailable")
         for directory in (source, *source.parents):
             try:
                 marker = os.lstat(directory / ".git")

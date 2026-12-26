@@ -4,6 +4,10 @@ All notable public releases of `zettel-kasten`, `zet`, and `ZET` should be docum
 
 This project uses semantic versioning for public compatibility checkpoints.
 
+## v0.4.85 - 2026-12-26
+
+- Reduce repeated work at startup, during diagnostics and when Windows reads indexes or verifies an installed runtime. Recheck individual storage entries without repeatedly decoding unchanged unrelated lines. Review independent repositories together and recheck their state before using the results. See the [release notes](wom-kit/docs/releases/v0.4.85.md).
+
 ## v0.4.84 - 2026-12-26
 
 - Review registered managed and migration copies together even when no standalone file qualifies. Check expected read volume, reuse current verification proofs and identify failed reads through a private index. Keep uncertain copies in place. See the [release notes](wom-kit/docs/releases/v0.4.84.md).

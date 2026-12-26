@@ -340,6 +340,7 @@ from . import object_storage_scope
 import argparse
 import codecs
 import copy
+from contextvars import ContextVar
 from collections import deque
 from concurrent.futures import Future
 import io
@@ -2518,7 +2519,7 @@ class Doctor:
         if not targets:
             return
         try:
-            parser = build_parser()
+            parser = _report_parser()
             inventory = _parser_capability_inventory(parser)
         except (TypeError, ValueError):
             parser = None
@@ -12400,10 +12401,20 @@ def parser_command_manifest(parser: argparse.ArgumentParser) -> list[dict[str, A
     return commands
 
 
+# A request's own parser already includes the complete verified status inventory.
+# Never reuse a mutable parser, a permission decision or archive data across invocations.
+_invocation_parser: ContextVar[argparse.ArgumentParser | None] = ContextVar("wom_invocation_parser", default=None)
+
+
+def _report_parser() -> argparse.ArgumentParser:
+    current = _invocation_parser.get()
+    return build_parser() if current is None else current
+
+
 def capabilities_result(*, no_commands: bool = False) -> dict[str, Any]:
     """Build the shared, read-only CLI/MCP capabilities result."""
 
-    parser = build_parser()
+    parser = _report_parser()
     commands = parser_command_manifest(parser)
     approval_inventory = _parser_capability_inventory(parser)
     expected_command_count = approval_inventory["counts"][
@@ -51451,7 +51462,11 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
         return 3
-    return int(args.func(args))
+    token = _invocation_parser.set(parser)
+    try:
+        return int(args.func(args))
+    finally:
+        _invocation_parser.reset(token)
 
 
 if __name__ == "__main__":

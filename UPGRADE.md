@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## v0.4.85 Faster launches and file checks
+
+Install in a fresh environment. Check for `archive 0.4.85` and [preview the project update](wom-kit/docs/releases/v0.4.85.md). The verified startup cache is prepared during the project update. Check the project's own launcher after approval.
+
+```powershell
+$womBootstrapNonce = [guid]::NewGuid().ToString("N")
+$womBootstrapRoot = Join-Path $env:LOCALAPPDATA "WOM\bootstrap-v0485-$womBootstrapNonce"
+py -3.12 -m venv $womBootstrapRoot
+$womBootstrapPython = (Get-Item -LiteralPath (Join-Path $womBootstrapRoot "Scripts\python.exe")).FullName
+& $womBootstrapPython -m pip install "https://github.com/mow-coding/zettel-kasten/releases/download/v0.4.85/wom_kit-0.4.85-py3-none-any.whl"
+& "$womBootstrapRoot\Scripts\archive.exe" --version
+```
+
 ## v0.4.84 Review registered migration copies together
 
 Install in a fresh environment. Check for `archive 0.4.84`, preview the project update and follow the [review steps](wom-kit/docs/releases/v0.4.84.md). Keep the managed copy for paired review.

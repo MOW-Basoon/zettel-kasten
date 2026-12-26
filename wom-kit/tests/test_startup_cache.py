@@ -110,6 +110,48 @@ class StartupCacheTests(unittest.TestCase):
                 cache.verify(self.root, verify_compiled=True)
             self.assertEqual(check.call_count, len(cache.MODULES) + 1)
 
+    def test_v2_coverage_is_unchanged_and_cannot_authorize_a_v3_extension(self):
+        manifest = self.root / cache.MANIFEST
+        document = json.loads(manifest.read_bytes())
+        document["schema"] = "wom-kit/startup-cache/v2"
+        self.assertEqual(len(cache.V2_MODULES), 17)
+        added = set(cache.MODULES) - set(cache.V2_MODULES)
+        self.assertIn("object_storage_restore", added)
+        for name in added:
+            document["modules"].pop(name)
+            (self.root / cache._filename(name)).unlink()
+        before = json.dumps(document).encode("utf8")
+        manifest.write_bytes(before)
+        retained = cache.verify(self.root, verify_compiled=True)
+        self.assertEqual(set(retained), {"wom_kit." + name for name in cache.V2_MODULES})
+        self.assertEqual(manifest.read_bytes(), before)
+        name = "object_storage_restore"
+        (self.root / cache._filename(name)).write_bytes(cache.compiled_bytes(b"answer = 42", name))
+        with self.assertRaises(cache.StartupCacheError):
+            cache.verify(self.root)
+
+    def test_new_cache_reads_every_source_and_payload_before_returning(self):
+        with mock.patch.object(cache, "_read", wraps=cache._read) as observe:
+            retained = cache.verify(self.root)
+        expected = [self.root / cache.MANIFEST]
+        for name in cache.MODULES:
+            expected += [self.root / (name + ".py"), self.root / cache._filename(name)]
+        self.assertCountEqual([call.args[0] for call in observe.call_args_list], expected)
+        self.assertEqual(list(retained), ["wom_kit." + name for name in cache.MODULES])
+
+    def test_late_extension_drift_or_missing_file_never_loads_a_partial_cache(self):
+        name = cache.MODULES[-1]
+        source = self.root / (name + ".py")
+        old = source.stat()
+        source.write_bytes(b"answer = 41\n")
+        os.utime(source, ns=(old.st_atime_ns, old.st_mtime_ns))
+        with self.assertRaises(cache.StartupCacheError):
+            cache.verify(self.root)
+        source.write_bytes(b"answer = 42\n")
+        (self.root / cache._filename(name)).unlink()
+        with self.assertRaises(cache.StartupCacheError):
+            cache.verify(self.root)
+
     def _retain_legacy_manifest(self):
         manifest = self.root / cache.MANIFEST
         document = json.loads(manifest.read_bytes())

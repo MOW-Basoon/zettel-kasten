@@ -1989,7 +1989,11 @@ def _fresh_revalidated(plan: ObjectStorageOffloadPlan) -> ObjectStorageOffloadPl
             if any(not current_scope.includes(spec.object_id, destructive=True) for spec in plan.specs):
                 raise ObjectStorageScopeError("object_storage_scope_changed")
     if plan.loaded_from_control or plan.concurrent:
-        _rows, groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
+        if len(plan.specs) == 1:
+            oid = plan.specs[0].object_id
+            groups = {oid: preservation._read_manifest_group_for_recheck(plan.archive_root, object_id=oid)}
+        else:
+            _rows, groups = preservation._read_manifest_groups(plan.archive_root, progress=None)
         for spec in plan.specs:
             group = groups.get(spec.object_id)
             if not group or _pair_token(_source_token(object_id=spec.object_id, rows=group,

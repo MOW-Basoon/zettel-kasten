@@ -3466,7 +3466,7 @@ def _project_update_completed_next_actions(
             return [
                 "Preparation was cancelled without updating the project or granting approval",
                 "After resolving the original blocker, review a fresh preview before giving separate approval",
-                "Run archive project-version-update <project-or-archive-root> --target v0.4.84 --dry-run --format json",
+                "Run archive project-version-update <project-or-archive-root> --target v0.4.85 --dry-run --format json",
             ]
         if state == "locked_preparation_candidate":
             return [
