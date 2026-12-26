@@ -56047,12 +56047,16 @@ def _index_file_observation(
     ):
         raise OSError("archive_index_projection_file_unsafe")
     before_generation = archive_index_file_generation(before)
-    with _hold_activity_group_evidence_file(
-        root,
-        path,
-        max_bytes=max_bytes,
-        _windows_parent=windows_parent,
-    ) as held:
+    # Only grouped rebuilds own a parent handle. Keep standalone observations
+    # on the ordinary bound-read interface used by the other readers.
+    observation = (
+        _hold_activity_group_evidence_file(root, path, max_bytes=max_bytes)
+        if windows_parent is None
+        else _hold_activity_group_evidence_file(
+            root, path, max_bytes=max_bytes, _windows_parent=windows_parent,
+        )
+    )
+    with observation as held:
         raw = held["raw"]
         descriptor = held.get("descriptor")
         held_stat = os.fstat(descriptor) if isinstance(descriptor, int) else os.stat(

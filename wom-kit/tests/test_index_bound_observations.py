@@ -53,6 +53,20 @@ class IndexObservationTests(unittest.TestCase):
         else:
             self.assertEqual(opened, ["zettels", "zettels", "inbox", "zettels"])
 
+    def test_standalone_snapshot_keeps_the_ordinary_bound_reader_contract(self):
+        original = services._hold_activity_group_evidence_file
+        reads = []
+
+        def observed(root, path, *, max_bytes):
+            reads.append((root, path, max_bytes))
+            return original(root, path, max_bytes=max_bytes)
+
+        path = self.paths[0]
+        with patch.object(services, "_hold_activity_group_evidence_file", observed):
+            snapshot = services.archive_index_stable_file_snapshot(self.root, path, max_bytes=2048)
+        self.assertEqual(reads, [(self.root, path, 2048)])
+        self.assertEqual(snapshot["raw"], path.read_bytes())
+
     def test_sibling_body_is_read_afresh_and_disappearance_is_not_ignored(self):
         with closing(services._index_zettel_observations(self.root, self.paths)) as rows:
             next(rows)
